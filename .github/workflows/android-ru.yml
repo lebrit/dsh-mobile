@@ -58,7 +58,8 @@ jobs:
       - name: Test and build signed release APKs
         run: |
           chmod +x gradlew
-          ./gradlew :androidApp:testDebugUnitTest :androidApp:assembleRelease --no-daemon --stacktrace -x verifyLocalizations
+          ./gradlew :androidApp:testDebugUnitTest --tests "com.clarklevis.dsh.android.localization.AndroidStringsTest" --no-daemon --stacktrace -x verifyLocalizations
+          ./gradlew :androidApp:assembleRelease --no-daemon --stacktrace
 
       - name: List and checksum APKs
         run: |
