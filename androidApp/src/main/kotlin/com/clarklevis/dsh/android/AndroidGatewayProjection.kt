@@ -986,9 +986,9 @@ internal class AndroidGatewayProjection(
 }
 
 private fun mobileConversationLabels(): ConversationProjectionLabels {
-    val isChinese = Locale.getDefault().language.startsWith("zh")
-    return if (isChinese) {
-        ConversationProjectionLabels(
+    val language = Locale.getDefault().language
+    return when {
+        language.startsWith("zh") -> ConversationProjectionLabels(
             commandRunning = "正在执行…", // i18n-ignore: zh branch of locale switch
             commandCompacting = "正在压缩…", // i18n-ignore: zh branch of locale switch
             commandCompleted = "已完成", // i18n-ignore: zh branch of locale switch
@@ -1002,8 +1002,28 @@ private fun mobileConversationLabels(): ConversationProjectionLabels {
             generationCancelled = "生成已取消", // i18n-ignore: zh branch of locale switch
             outputTruncated = "输出已截断，保留开头和末尾" // i18n-ignore: zh branch of locale switch
         )
-    } else {
-        ConversationProjectionLabels()
+        language == "ru" -> ConversationProjectionLabels(
+            userMessage = "Вы",
+            context = "Контекст · ",
+            streamingReasoning = "Рассуждения",
+            finalReasoning = "Рассуждения",
+            assemblingTool = "Инструмент",
+            toolResultDone = "Результат инструмента",
+            toolResultFailed = "Ошибка инструмента",
+            commandRunning = "Выполняется…",
+            commandCompacting = "Сжатие…",
+            commandCompleted = "Готово",
+            commandFailed = "Ошибка",
+            compactedHistory = "История сжата: элементов — {items} (~{tokens} токенов)",
+            interrupted = "Генерация прервана",
+            modelAttemptFailed = "Не удалось выполнить запрос к модели",
+            modelRetrying = "Повторный запрос к модели",
+            modelRetried = "Запрос к модели повторён",
+            generationFailed = "Ошибка генерации",
+            generationCancelled = "Генерация отменена",
+            outputTruncated = "Вывод обрезан: показаны начало и конец"
+        )
+        else -> ConversationProjectionLabels()
     }
 }
 

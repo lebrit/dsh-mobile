@@ -129,7 +129,7 @@ def check_android_ui(errors: list[str]) -> int:
     text = path.read_text()
     # `chinese` 只收语义键（如共享 UiMessage 的 `voice.hint`）的中文文案；中文源键在 zh 下直接显示键本身。
     chinese_source = text.split("internal val chinese:", 1)[1].split("internal val english:", 1)[0]
-    source = text.split("internal val english:", 1)[1]
+    source = text.split("internal val english:", 1)[1].split("internal val russian:", 1)[0]
     chinese: dict[str, str] = {}
     for match in KOTLIN_TRANSLATION.finditer(chinese_source):
         key, value = (kotlin_string(raw) for raw in match.groups())
@@ -156,6 +156,26 @@ def check_android_ui(errors: list[str]) -> int:
             errors.append(f"Android UI: {key!r} 的中英文格式参数不一致")
     for key in sorted(chinese.keys() - catalog.keys()):
         errors.append(f"Android UI: 语义键 {key!r} 缺少英文译文（english 表）")
+    has_russian = "internal val russian:" in text
+    russian_source = ""
+    if has_russian:
+        russian_source = text.split("internal val russian:", 1)[1].split("private val russianPlurals:", 1)[0]
+    russian: dict[str, str] = {}
+    for match in KOTLIN_TRANSLATION.finditer(russian_source):
+        key, translated = (kotlin_string(raw) for raw in match.groups())
+        if key in russian:
+            errors.append(f"Android UI: {key!r} 俄语重复收录")
+        russian[key] = translated
+        if key not in catalog:
+            errors.append(f"Android UI: 俄语键 {key!r} 不在英文目录中")
+            continue
+        if not translated.strip() or HAN.search(translated):
+            errors.append(f"Android UI: {key!r} 缺少完整俄语译文")
+        elif arguments(catalog[key], ANDROID_ARGUMENT) != arguments(translated, ANDROID_ARGUMENT):
+            errors.append(f"Android UI: {key!r} 的英文和俄文格式参数不一致")
+    if has_russian:
+        for key in sorted(catalog.keys() - russian.keys()):
+            errors.append(f"Android UI: {key!r} 缺少俄语译文（russian 表）")
     for path in ANDROID_SOURCES.rglob("*.kt"):
         if path.name == "AndroidStrings.kt":
             continue

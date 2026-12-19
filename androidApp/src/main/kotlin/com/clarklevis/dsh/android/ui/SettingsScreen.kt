@@ -275,7 +275,7 @@ internal fun SettingsScreen(
                         }
                         SettingsSection(
                             title = appText("外观"),
-                            footer = appText("语言设置将在重新启动应用后生效。支持简体中文和英文。")
+                            footer = appText("语言设置将在重新启动应用后生效。支持简体中文、英文和俄语。")
                         ) {
                             InterfaceStyleSettingsRow()
                             SettingsDivider()

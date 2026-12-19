@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Whaleness RU</string>
+    <string name="workspace_hero_title">В неизвестность</string>
+    <string name="gateway_notification_channel">Связь с агентом</string>
+    <string name="gateway_notification_channel_description">Поддерживать подключение мобильного шлюза в фоновом режиме</string>
+    <string name="gateway_active_notification_title">Служба подключения Whaleness Harness</string>
+    <string name="gateway_active_notification_text">Подключение шлюза поддерживается</string>
+    <string name="gateway_disconnect_action">Отключить</string>
+    <string name="agent_alert_notification_channel">Уведомления агента</string>
+    <string name="agent_alert_notification_channel_description">Вопросы, запросы подтверждения и результаты задач</string>
+    <string name="agent_question_notification_title">Требуется ответ</string>
+    <string name="agent_question_notification_detail">%1$s: %2$s</string>
+    <string name="agent_question_notification_generic">%1$s: Агент ждёт вашего ответа или выбора</string>
+    <string name="agent_approval_notification_title">Требуется подтверждение</string>
+    <string name="agent_approval_notification_detail">%1$s: %2$s</string>
+    <string name="agent_approval_notification_generic">%1$s: Агент запрашивает подтверждение этого действия</string>
+    <string name="agent_execution_completed_notification_title">Выполнение завершено</string>
+    <string name="agent_execution_completed_notification_body">%1$s: Агент завершил эту задачу</string>
+    <string name="agent_execution_failed_notification_title">Ошибка выполнения</string>
+    <string name="agent_execution_failed_notification_body">%1$s: Откройте приложение, чтобы посмотреть результат</string>
+</resources>

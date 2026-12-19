@@ -22,7 +22,9 @@ android {
     }
 
     defaultConfig {
-        applicationId = "com.clarklevis.dsh.android"
+        // Standalone Russian build: installs alongside the upstream Whaleness app
+        // because CI cannot sign with the upstream release key.
+        applicationId = "com.clarklevis.dsh.android.ru"
         minSdk = 24
         targetSdk = 36
         versionCode = 50

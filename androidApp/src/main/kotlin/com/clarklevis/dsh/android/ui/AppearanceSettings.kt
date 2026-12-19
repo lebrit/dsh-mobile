@@ -29,19 +29,21 @@ internal enum class InterfaceStyle(private val sourceTitle: String) {
 }
 
 internal enum class AppLanguage {
-    SYSTEM, SIMPLIFIED_CHINESE, ENGLISH;
+    SYSTEM, SIMPLIFIED_CHINESE, ENGLISH, RUSSIAN;
 
     val title: String get() = when (this) {
         SYSTEM -> appText("跟随系统")
         SIMPLIFIED_CHINESE -> "简体中文" // i18n-ignore: language endonym, shown in its own language
         ENGLISH -> "English"
+        RUSSIAN -> "Русский"
     }
 }
 
 internal fun appLocale(language: AppLanguage, systemLocale: Locale): Locale = when (language) {
-    AppLanguage.SYSTEM -> systemLocale.takeIf { it.language in setOf("zh", "en") } ?: Locale.ENGLISH
+    AppLanguage.SYSTEM -> systemLocale.takeIf { it.language in setOf("zh", "en", "ru") } ?: Locale.ENGLISH
     AppLanguage.SIMPLIFIED_CHINESE -> Locale.SIMPLIFIED_CHINESE
     AppLanguage.ENGLISH -> Locale.ENGLISH
+    AppLanguage.RUSSIAN -> Locale.forLanguageTag("ru")
 }
 
 internal class AppearanceSettings(private val preferences: SharedPreferences) {

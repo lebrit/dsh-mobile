@@ -99,6 +99,47 @@ class AndroidStringsTest {
     }
 
     @Test
+    fun catalogHasRussianForEveryEntryWithMatchingArguments() {
+        val argument = Regex("%(\\d+)\\\\$s")
+        assertEquals(AndroidStrings.english.keys, AndroidStrings.russian.keys)
+        AndroidStrings.english.forEach { (source, english) ->
+            val russian = AndroidStrings.russian.getValue(source)
+            assertTrue("Empty Russian translation: $source", russian.isNotBlank())
+            assertFalse("Russian contains Chinese: $source", russian.any { it in '\u4e00'..'\u9fff' })
+            assertEquals(
+                "Russian translation arguments: $source",
+                argument.findAll(english).map { it.groupValues[1] }.toSet(),
+                argument.findAll(russian).map { it.groupValues[1] }.toSet()
+            )
+        }
+    }
+
+    @Test
+    fun russianLocaleUsesRussianCopyAndThreeCountForms() {
+        Locale.setDefault(Locale.forLanguageTag("ru"))
+        assertEquals(Locale.forLanguageTag("ru"), appLocale(AppLanguage.RUSSIAN, Locale.US))
+        assertEquals("ru", appLocale(AppLanguage.SYSTEM, Locale.forLanguageTag("ru-RU")).language)
+        assertEquals("Русский", AppLanguage.RUSSIAN.title)
+        assertEquals("Светлая", InterfaceStyle.LIGHT.title)
+        assertEquals("Новый диалог", appText("新建对话"))
+        assertEquals(
+            "Изменения языка вступят в силу после перезапуска приложения. Поддерживаются упрощённый китайский, английский и русский языки.",
+            appText("语言设置将在重新启动应用后生效。支持简体中文、英文和俄语。")
+        )
+        assertEquals("1 сессия", appText("%1\$s 个会话", 1))
+        assertEquals("2 сессии", appText("%1\$s 个会话", 2))
+        assertEquals("5 сессий", appText("%1\$s 个会话", 5))
+        assertEquals("11 сессий", appText("%1\$s 个会话", 11))
+        assertEquals("21 сессия", appText("%1\$s 个会话", 21))
+        assertEquals("22 сессии", appText("%1\$s 个会话", 22))
+        assertEquals("1 строка", appText(UiMessage("tool.lines", listOf("1"))))
+        assertEquals("5 строк", appText(UiMessage("tool.lines", listOf("5"))))
+        assertEquals("1 минуту назад", appText("%1\$s 分钟前", 1))
+        assertEquals("2 минуты назад", appText("%1\$s 分钟前", 2))
+        assertEquals("5 минут назад", appText("%1\$s 分钟前", 5))
+    }
+
+    @Test
     fun formattedUserValuesArePreservedLiterally() {
         val filename = "进度 100% \$1.txt"
         assertEquals("Downloading $filename", appText("正在下载 %1\$s", filename))
