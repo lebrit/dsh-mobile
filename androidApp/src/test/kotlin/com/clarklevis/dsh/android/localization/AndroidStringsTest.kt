@@ -100,7 +100,7 @@ class AndroidStringsTest {
 
     @Test
     fun catalogHasRussianForEveryEntryWithMatchingArguments() {
-        val argument = Regex("%(\\d+)\\\\$s")
+        val argument = Regex("%(\\d+)\\\$s")
         assertEquals(AndroidStrings.english.keys, AndroidStrings.russian.keys)
         AndroidStrings.english.forEach { (source, english) ->
             val russian = AndroidStrings.russian.getValue(source)
