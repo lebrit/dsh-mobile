@@ -3676,7 +3676,7 @@ internal object AndroidStrings {
         "tool.kind.fetch" to "Получение",
         "tool.kind.other" to "Инструмент",
         "tool.lines" to "%1\$s строк",
-        "tool.replacedLines" to "Заменить строки: %1\$s → %2\$s"
+        "tool.replacedLines" to "Заменить строки: %1\$s → %2\$s",
         "Agent 已暂停" to "Агент приостановлен",
         "Agent 正在操作电脑" to "Агент управляет компьютером",
         "交还后，Agent 会重新查看当前窗口，保留你的修改并继续任务。" to "После возврата управления агент заново проверит окно, сохранит ваши изменения и продолжит задачу.",
