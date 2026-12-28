@@ -8,6 +8,7 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 class SharedVoiceInputStoreTest {
@@ -92,7 +93,8 @@ class SharedVoiceInputStoreTest {
         assertEquals(null, repeated.draftUpdate)
         val next = transcribe(store)
         val second = store.acceptJson("""{"kind":"speech-transcript","requestId":"$next","text":"下一条"}""")
-        assertEquals("下一条", second.draftUpdate)
+        // 未手动发送时，下一次转写应追加到本次草稿。
+        assertEquals("编辑后发送\n下一条", second.draftUpdate)
         assertEquals(null, second.submitContext)
         assertFalse(result.snapshot.keyboardVisible)
         assertTrue(result.requests.isEmpty())
@@ -511,6 +513,33 @@ class SharedVoiceInputStoreTest {
         store.acceptJson("""{"kind":"error","message":"unrelated"}""")
         assertEquals(null, store.snapshot().error)
         assertTrue(store.snapshot().ready)
+    }
+
+    @Test
+    fun reopeningComposerKeepsConnectionSubscriptionButReleasesCapture() {
+        val store = SharedVoiceInputStore()
+        store.open("a", "")
+        val opening = store.connectionChanged(true, true)
+        val catalog = opening.requests.single { it.requestType == "speech-catalog" }
+        val watch = opening.requests.single { it.requestType == "speech-subscribe" }
+        val leaving = store.leave()
+        assertTrue(leaving.requests.isEmpty())
+        assertTrue(leaving.effects.any { it.action == "releaseCapture" })
+        store.open("b", "")
+        assertTrue(store.connectionChanged(true, true).requests.isEmpty())
+        store.requestFailed(requireNotNull(catalog.correlationId), UiMessage.raw("timeout"))
+        val ready = """{"kind":"speech-state","requestId":"${watch.correlationId}","available":true,"selection":{"providerId":"p"},"providers":[{"id":"p","preparation":{"phase":"ready"}}]}"""
+        assertTrue(store.acceptJson(ready).snapshot.ready)
+        assertNull(store.snapshot().error)
+        store.setVoiceMode(true)
+        store.leave()
+        assertFalse(store.snapshot().voiceMode)
+        store.open("c", "")
+        assertTrue(store.connectionChanged(true, true).snapshot.ready)
+        store.connectionChanged(false, false)
+        val reconnect = store.connectionChanged(true, true)
+        assertEquals(2, reconnect.requests.size)
+        assertFalse(store.acceptJson(ready).snapshot.ready)
     }
 
     @Test

@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="app_name">Whaleness</string>
+    <string name="app_name">Whaleness RU+</string>
     <string name="workspace_hero_title">探索未至之境</string>
     <string name="gateway_notification_channel">Agent 连接</string>
     <string name="gateway_notification_channel_description">保持 Mobile Gateway 后台连接</string>
