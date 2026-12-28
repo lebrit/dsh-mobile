@@ -572,6 +572,7 @@ internal fun WorkspaceScreen(
                     onDarkBackground = onDarkBackground,
                 )
                 GatewaySwitcherBar(onDarkBackground = onDarkBackground)
+                RelayDashboardButton()
             }
         }
         if (botMode) {

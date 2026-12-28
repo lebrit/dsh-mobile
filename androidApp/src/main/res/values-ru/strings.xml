@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="app_name">Whaleness RU</string>
+    <string name="app_name">Whaleness RU+</string>
     <string name="workspace_hero_title">В неизвестность</string>
     <string name="gateway_notification_channel">Связь с агентом</string>
     <string name="gateway_notification_channel_description">Поддерживать подключение мобильного шлюза в фоновом режиме</string>

@@ -3,7 +3,7 @@ name: Build Whaleness RU Android APK
 on:
   workflow_dispatch:
   push:
-    branches: [ru-localization]
+    branches: [ru-compat-1.9.2]
 
 permissions:
   contents: read
@@ -55,10 +55,21 @@ jobs:
       - name: Verify Android localization catalogs
         run: python3 scripts/verify-localizations.py --android-only
 
+      - name: Prepare persistent RU signing key
+        env:
+          RU_KEYSTORE_B64: ${{ secrets.WHALENESS_RU_KEYSTORE_B64 }}
+          RU_SIGNING_PASSWORD: ${{ secrets.WHALENESS_RU_SIGNING_PASSWORD }}
+        run: |
+          test -n "$RU_KEYSTORE_B64" && test -n "$RU_SIGNING_PASSWORD"
+          umask 077
+          printf '%s' "$RU_KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/whaleness-ru.p12"
+          echo "RU_SIGNING_STORE=$RUNNER_TEMP/whaleness-ru.p12" >> "$GITHUB_ENV"
+          echo "RU_SIGNING_PASSWORD=$RU_SIGNING_PASSWORD" >> "$GITHUB_ENV"
+
       - name: Test and build signed release APKs
         run: |
           chmod +x gradlew
-          ./gradlew :androidApp:testDebugUnitTest --tests "com.clarklevis.dsh.android.localization.AndroidStringsTest" --no-daemon --stacktrace -x verifyLocalizations
+          ./gradlew :androidApp:testDebugUnitTest --tests "com.clarklevis.dsh.android.localization.AndroidStringsTest" --tests "com.clarklevis.dsh.android.ui.RelayDashboardTest" --no-daemon --stacktrace -x verifyLocalizations
           ./gradlew :androidApp:assembleRelease --no-daemon --stacktrace
 
       - name: List and checksum APKs
@@ -67,11 +78,14 @@ jobs:
           ls -lh "$APK_DIR"
           (cd "$APK_DIR" && sha256sum *.apk > SHA256SUMS.txt)
           cat "$APK_DIR/SHA256SUMS.txt"
+          for apk in "$APK_DIR"/*.apk; do
+            "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --print-certs "$apk"
+          done
 
       - name: Upload APKs
         uses: actions/upload-artifact@v4
         with:
-          name: whaleness-ru-1.9.0-apk
+          name: whaleness-ru-1.9.2-compat-apk
           path: |
             androidApp/build/outputs/apk/release/*.apk
             androidApp/build/outputs/apk/release/SHA256SUMS.txt

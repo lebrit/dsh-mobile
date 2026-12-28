@@ -24,12 +24,24 @@ android {
     defaultConfig {
         // Standalone Russian build: installs alongside the upstream Whaleness app
         // because CI cannot sign with the upstream release key.
-        applicationId = "com.clarklevis.dsh.android.ru"
+        applicationId = "com.clarklevis.dsh.android.ru.stable"
         minSdk = 24
         targetSdk = 36
-        versionCode = 50
-        versionName = "1.9.0"
+        versionCode = 53
+        versionName = "1.9.2"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+    }
+
+    val stableStore = System.getenv("RU_SIGNING_STORE")
+    signingConfigs {
+        if (stableStore != null) {
+            create("ruStable") {
+                storeFile = file(stableStore)
+                storePassword = requireNotNull(System.getenv("RU_SIGNING_PASSWORD"))
+                keyAlias = "whaleness-ru"
+                keyPassword = storePassword
+            }
+        }
     }
 
     buildTypes {
@@ -39,7 +51,7 @@ android {
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
             )
-            signingConfig = signingConfigs.getByName("debug")
+            signingConfig = if (stableStore != null) signingConfigs.getByName("ruStable") else null
         }
     }
 
