@@ -27,7 +27,7 @@ android {
         applicationId = "com.clarklevis.dsh.android.ru.stable"
         minSdk = 24
         targetSdk = 36
-        versionCode = 51
+        versionCode = 52
         versionName = "1.9.1"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }

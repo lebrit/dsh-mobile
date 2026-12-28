@@ -26,9 +26,9 @@ import javax.crypto.spec.GCMParameterSpec
  * token/device id 先由 Android Keystore AES-GCM 加密，再写入独立的 no-backup DataStore。
  * 普通配置 DataStore 永远不会出现敏感明文。
  */
-class AndroidGatewayCredentialStore(context: Context) : GatewayCredentialStore {
+class AndroidGatewayCredentialStore(context: Context, private val credentialFileName: String = CREDENTIAL_FILE_NAME, private val keyAlias: String = KEY_ALIAS) : GatewayCredentialStore {
     private val dataStore: DataStore<Preferences> = PreferenceDataStoreFactory.create(
-        produceFile = { context.noBackupFilesDir.resolve(CREDENTIAL_FILE_NAME) }
+        produceFile = { context.noBackupFilesDir.resolve(credentialFileName) }
     )
     private val mutex = Mutex()
 
@@ -101,11 +101,11 @@ class AndroidGatewayCredentialStore(context: Context) : GatewayCredentialStore {
 
     private fun loadOrCreateKey(): SecretKey {
         val keyStore = KeyStore.getInstance(KEYSTORE_PROVIDER).apply { load(null) }
-        (keyStore.getKey(KEY_ALIAS, null) as? SecretKey)?.let { return it }
+        (keyStore.getKey(keyAlias, null) as? SecretKey)?.let { return it }
         val generator = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, KEYSTORE_PROVIDER)
         generator.init(
             KeyGenParameterSpec.Builder(
-                KEY_ALIAS,
+                keyAlias,
                 KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT
             )
                 .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
