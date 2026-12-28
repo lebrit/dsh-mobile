@@ -80,6 +80,58 @@ class ConversationKeyboardDeviceTest {
     }
 
     @Test
+    fun contextRingStaysBesideTheActionAndOpensWithoutFocusing() {
+        val voice = SharedVoiceInputStore().apply { connectionChanged(true, true) }
+        val fixture = showConversation(voice, largeFont = true)
+        try {
+            val instrumentation = InstrumentationRegistry.getInstrumentation()
+            fun capture(name: String) {
+                compose.waitForIdle()
+                Thread.sleep(200)
+                instrumentation.targetContext.cacheDir.resolve("ring-$name.png").outputStream().use { stream ->
+                    instrumentation.uiAutomation.takeScreenshot().compress(Bitmap.CompressFormat.PNG, 100, stream)
+                }
+            }
+            compose.runOnIdle {
+                fixture.holder.wirePayload = """{"kind":"context-usage","sessionId":"keyboard-session","asOfSeq":14,"contextPressure":{"pressureTokens":250000,"contextWindow":1000000},"tokenUsage":{"uncachedInputTokens":5900,"cacheReadTokens":26900,"outputTokens":217200}}"""
+                fixture.holder.submitWirePayload()
+            }
+            val editor = compose.onNodeWithTag("composer-input")
+            val ring = compose.onNodeWithTag("context-usage-ring")
+            val action = compose.onNodeWithTag("composer-action")
+            val popup = compose.onNodeWithTag("context-usage-popover")
+            val originalId = ring.fetchSemanticsNode().id
+            fun checkRing(compact: Boolean) {
+                val bounds = ring.assertIsDisplayed().fetchSemanticsNode().boundsInRoot
+                val button = action.assertIsDisplayed().fetchSemanticsNode().boundsInRoot
+                org.junit.Assert.assertEquals(originalId, ring.fetchSemanticsNode().id)
+                org.junit.Assert.assertEquals(button.center.y, bounds.center.y, 1f)
+                assertTrue(bounds.right < button.left)
+                if (compact) assertTrue(editor.fetchSemanticsNode().boundsInRoot.right < bounds.left)
+            }
+            checkRing(true)
+            capture("compact")
+            ring.performTouchInput { click() }
+            popup.assertIsDisplayed()
+            compose.onNodeWithText("25%").assertIsDisplayed()
+            capture("popup")
+            androidx.test.espresso.Espresso.pressBack()
+            popup.assertDoesNotExist()
+            editor.assertIsNotFocused().performTouchInput { click() }
+            waitForIme(fixture.view, true)
+            checkRing(false)
+            capture("expanded")
+            val draft = "Long draft ".repeat(6)
+            editor.performTextInput(draft)
+            compose.onNodeWithTag("conversation-timeline").performTouchInput { click(Offset(center.x, 40f)) }
+            waitForIme(fixture.view, false)
+            editor.assertIsNotFocused().assertTextContains(draft)
+            checkRing(true)
+            capture("draft")
+        } finally { fixture.holder.close() }
+    }
+
+    @Test
     fun compactComposerExpandsAndCollapsesWithoutReplacingEditorOrLosingDraft() {
         val fixture = showConversation()
         try {
@@ -513,6 +565,87 @@ class ConversationKeyboardDeviceTest {
     }
 
     @Test
+    fun previewGlassGrowsWithoutHidingConversationOrLosingWords() {
+        val shared = SharedVoiceInputStore()
+        shared.open("keyboard-session", "")
+        shared.setVoiceMode(true)
+        val catalog = shared.connectionChanged(true, true).requests.first { it.requestType == "speech-catalog" }.correlationId
+        shared.acceptJson("""{"kind":"speech-catalog","requestId":"$catalog","available":true,"selection":{"providerId":"p"},"providers":[{"id":"p","preparation":{"phase":"ready"}}]}""")
+        val id = shared.press(1000).effects.first { it.action == "permission" }.recordingId
+        shared.permissionResult(id, true, 1001)
+        shared.captureStarted(id, 1002)
+        val fixture = showConversation(shared)
+        val voice = fixture.holder.voiceInput
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val window = compose.onNodeWithTag("voice-live-window")
+        fun capture(label: String) {
+            compose.waitForIdle()
+            // 等待系统合成器提交这一帧，避免截到上一次转写结果。
+            android.os.SystemClock.sleep(300)
+            val screen = instrumentation.uiAutomation.takeScreenshot()
+            instrumentation.targetContext.cacheDir.resolve("glass-$label.png").outputStream().use {
+                screen.compress(Bitmap.CompressFormat.PNG, 100, it)
+            }
+            screen.recycle()
+        }
+        fun preview(now: Long, bytes: Int, text: String) {
+            compose.runOnIdle {
+                shared.level(id, 0.1f, now)
+                val read = shared.tick(now).effects.single()
+                assertTrue(read.previewBytes >= bytes)
+                val pcm = Base64.encodeToString(ByteArray(bytes) { 1 }, Base64.NO_WRAP)
+                val request = shared.previewCaptured(id, pcm).requests.single().correlationId
+                voice.accept("""{"kind":"speech-transcript","requestId":"$request","text":"$text"}""")
+            }
+            if (!compose.mainClock.autoAdvance) compose.mainClock.advanceTimeBy(220)
+            window.assertIsDisplayed()
+        }
+        try {
+            compose.mainClock.autoAdvance = false
+            val first = "你可以听到。"
+            preview(2500, 48000, first)
+            val partial = compose.onNodeWithTag("voice-live-transcript").fetchSemanticsNode()
+                .config[SemanticsProperties.Text].single().text
+            assertTrue(partial.isNotEmpty() && first.startsWith(partial) && partial != first)
+            val opening = window.fetchSemanticsNode().boundsInRoot
+            capture("typing")
+            compose.mainClock.advanceTimeBy(900)
+            compose.onNodeWithTag("voice-live-transcript").assertTextContains(first)
+            val short = window.fetchSemanticsNode().boundsInRoot
+            assertTrue(short.width > opening.width)
+            capture("short")
+            val revised = "你可以听到我说话吗？我想说。"
+            preview(7100, 192000, revised)
+            compose.onNodeWithTag("voice-live-transcript").assertTextContains("你可以听到我", substring = true)
+            compose.mainClock.advanceTimeBy(1200)
+            compose.onNodeWithTag("voice-live-transcript").assertTextContains(revised)
+            capture("corrected")
+            val medium = window.fetchSemanticsNode().boundsInRoot
+            assertTrue(medium.width > short.width)
+            preview(13100, 384000, "你能听见我说话吗？" + "开会时请带上之前讨论过的资料。".repeat(12) + "最后一行")
+            capture("growing")
+            compose.mainClock.advanceTimeBy(9800)
+            compose.mainClock.autoAdvance = true
+            val long = window.fetchSemanticsNode().boundsInRoot
+            assertTrue(long.height > short.height && long.height <= fixture.view.height * 0.42f + 2f)
+            assertTrue(long.bottom < compose.onNodeWithTag("voice-recording-overlay").fetchSemanticsNode().boundsInRoot.top + 2f)
+            capture("long")
+            compose.onNodeWithTag("voice-live-transcript").assertTextContains("你能听见", substring = true)
+                .assertTextContains("最后一行", substring = true)
+            preview(14600, 432000, "能听到吗？")
+            compose.runOnIdle { voice.move(0f, -90f) }
+            window.assertIsDisplayed()
+            compose.onNodeWithTag("voice-live-transcript").assertTextContains("能听到吗？")
+            capture("cancel")
+            compose.runOnIdle { voice.release() }
+            window.assertDoesNotExist()
+        } finally {
+            compose.mainClock.autoAdvance = true
+            fixture.holder.close()
+        }
+    }
+
+    @Test
     fun particleMaskCoversComposerAndSwitchesToLightRedForCancellation() {
         val shared = SharedVoiceInputStore()
         shared.open("keyboard-session", "")
@@ -629,7 +762,7 @@ class ConversationKeyboardDeviceTest {
         }
     }
 
-    private fun showConversation(voiceStore: SharedVoiceInputStore = SharedVoiceInputStore()): Fixture {
+    private fun showConversation(voiceStore: SharedVoiceInputStore = SharedVoiceInputStore(), largeFont: Boolean = false): Fixture {
         val holder = AndroidSharedStateHolder(voiceStore = voiceStore).apply {
             wirePayload =
                 """{"kind":"sessions","items":[{"sessionId":"keyboard-session","updatedAt":1786937352000,"running":false,"blank":false,"cwd":"/tmp/keyboard","agentPreset":"standard"}]}"""
@@ -649,7 +782,11 @@ class ConversationKeyboardDeviceTest {
         lateinit var view: View
         compose.setContent {
             view = LocalView.current
-            DshTheme {
+            val appearance = if (largeFont) androidx.compose.runtime.remember {
+                AppearanceSettings(view.context.getSharedPreferences("ring-test", android.content.Context.MODE_PRIVATE))
+                    .apply { selectFontScale(1.5f) }
+            } else rememberAppearanceSettings()
+            DshTheme(appearance = appearance) {
                 ConversationScreen(
                     stateHolder = holder,
                     onPickImage = {},

@@ -83,6 +83,8 @@ class AndroidSharedStateHolder(
     private val botStore = com.clarklevis.dsh.shared.facade.SharedBotStore()
     var botSnapshot by mutableStateOf(botStore.snapshot())
         private set
+    internal var botWorkActive = false
+        private set
     private var botCacheRestored = false
     private var botCacheSave: Job? = null
     private val botCacheMutex = kotlinx.coroutines.sync.Mutex()
@@ -128,8 +130,11 @@ class AndroidSharedStateHolder(
         }
         if (botConversationTest != null) {
             activation.requests.firstOrNull { it.payload.contains("bot-subscribe") }?.correlationId?.let { id ->
+                val capabilities = if (botConversationTest == "conversation-room-legacy")
+                    listOf("write-state", "bot-conversations", "room-avatars")
+                else listOf("bot-conversations", "bot-creation", "bot-room-rename", "bot-room-avatar")
                 botSnapshot = botStore.acceptJson(org.json.JSONObject().put("kind", "bot-subscribed").put("requestId", id)
-                    .put("hello", org.json.JSONObject().put("capabilities", org.json.JSONArray(listOf("bot-conversations", "bot-creation", "bot-room-rename", "bot-room-avatar")))).toString()).snapshot
+                    .put("hello", org.json.JSONObject().put("capabilities", org.json.JSONArray(capabilities))).toString()).snapshot
             }
         }
         if (errorCode != null) activation.requests.forEach { request ->
@@ -152,6 +157,8 @@ class AndroidSharedStateHolder(
                 gatewayState.connection == GatewayConnectionState.CONNECTED))
         }
     }
+
+    internal fun openBotNotification(id: String) = applyBotTransition(botStore.openNotification(id))
 
     fun selectBotChat(id: String?) {
         val transition = botStore.selectChat(id)
@@ -286,6 +293,12 @@ class AndroidSharedStateHolder(
             botFileUploads.select(selectedBotSessionId, allowsAttachments)
         }
         val appGraph = graph ?: return
+        transition.notifications.forEach { appGraph.agentNotifications.notifyBot(appGraph.gatewayLocalId, it) }
+        if (botWorkActive != transition.hasActiveWork) {
+            botWorkActive = transition.hasActiveWork
+            val app = appGraph.application as? DshAndroidApplication
+            if (app?.graph === appGraph) app.hosts.applyConnectionKeepAlive()
+        }
         if (botCacheRestored) {
             botCacheSave?.cancel()
             botCacheSave = appGraph.applicationScope.launch {
@@ -413,6 +426,21 @@ class AndroidSharedStateHolder(
     private var switchingTeamMember = false
     private val teamDrafts = mutableMapOf<String, Pair<String, List<AndroidPreparedImage>>>()
     val teamSessionTitle get() = snapshot.sessions.firstOrNull { it.id == teamLeadSessionId }?.title ?: appText("Lead 会话")
+    internal suspend fun computerVideoRoute(endpoint: String): Pair<okhttp3.OkHttpClient, okhttp3.Request> {
+        val host = checkNotNull(graph)
+        val credential = host.credentialStore
+        val device = credential.loadOrCreateDeviceId()
+        val token = checkNotNull(credential.loadToken(endpoint)?.takeIf(String::isNotBlank))
+        check(gatewayState.endpoint == endpoint && gatewayState.connection == GatewayConnectionState.CONNECTED)
+        val request = okhttp3.Request.Builder().url(endpoint)
+            .header("Sec-WebSocket-Protocol", "dsh-mobile-v1")
+            .header("X-DSH-Channel", "video")
+            .header("X-DSH-Device-ID", device)
+            .header("Authorization", "Bearer $token")
+            .build()
+        return host.routeClientProvider().newBuilder().followRedirects(false).build() to request
+    }
+
     val isViewingTeamMember get() = snapshot.selectedSessionId?.let(teamStore::isChild) == true
     val selectedMemberCanSend get() = snapshot.selectedSessionId?.let(teamStore::canSend) != false
     val selectedSessionIsRunning get() = teamSnapshot.members.firstOrNull { it.id == snapshot.selectedSessionId }?.running
@@ -2785,13 +2813,15 @@ class AndroidSharedStateHolder(
         applySlashCommandTransition(slashCommandStore.clearActiveCommand())
     }
 
-    fun submitVoiceTranscript(context: String, text: String) {
+    fun submitVoiceTranscript(context: String, text: String): String? {
         if (context != (pendingSelectedSessionId ?: snapshot.selectedSessionId ?: "new-session") ||
-            composerText.isNotEmpty()) return
+            composerText.isNotEmpty()) return null
         val canSubmit = messageDraft.isBlank() && preparedImages.isEmpty() && !preparingImages &&
             fileUploads.drafts.isEmpty() && !fileUploads.preparing
         composerText = text
-        if (canSubmit && canSend) sendMessage(allowCommands = false)
+        if (!canSubmit || !canSend) return null
+        sendMessage(allowCommands = false)
+        return pendingMessageSubmission?.requestId
     }
 
     fun sendMessage(mode: String = "queue", allowCommands: Boolean = true) {
@@ -2999,6 +3029,7 @@ class AndroidSharedStateHolder(
 
     private fun applyMessageSendResult(submission: MessageSubmission, sent: Boolean) {
         if (!sent) return
+        messageAcceptedRequestId = submission.requestId
         fileUploads.accepted(submission.fileIds)
         if (submission.preserveComposer) return
         if (submission.sessionId != (pendingSelectedSessionId ?: snapshot.selectedSessionId)) {
@@ -3189,6 +3220,8 @@ class AndroidSharedStateHolder(
     }
 
     val messageSubmissionPending: Boolean get() = pendingMessageSubmission != null
+    var messageAcceptedRequestId: String? by mutableStateOf(null)
+        private set
 
     val canSend: Boolean
         get() = gatewayState.connection == GatewayConnectionState.CONNECTED && selectedMemberCanSend &&
@@ -3276,6 +3309,7 @@ class AndroidSharedStateHolder(
 
     internal fun notifyPendingAgentRequests() {
         val appGraph = graph ?: return
+        botStore.pendingNotifications().forEach { appGraph.agentNotifications.notifyBot(appGraph.gatewayLocalId, it) }
         for (frame in pendingAgentNotificationFrames(snapshot)) {
             notifyUserForAgentFrame(appGraph, frame)
         }

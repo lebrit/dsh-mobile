@@ -39,6 +39,7 @@ import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
@@ -67,6 +68,7 @@ import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.RowScope
@@ -130,11 +132,13 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.MotionDurationScale
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.graphics.drawscope.clipPath
 import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.animation.animateContentSize
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.draw.dropShadow
@@ -143,6 +147,13 @@ import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.unit.toSize
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.positionInRoot
+import com.clarklevis.dsh.shared.facade.VoiceSendTarget
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.withTimeoutOrNull
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
@@ -178,6 +189,10 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.graphics.BlendMode
+import androidx.compose.ui.graphics.CompositingStrategy
+import androidx.compose.ui.unit.Density
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -214,6 +229,7 @@ import com.clarklevis.dsh.shared.facade.BotErrorCallout
 import com.clarklevis.dsh.android.platform.AndroidVoiceInputAdapter
 import com.clarklevis.dsh.android.platform.AndroidSpeechOutput
 import com.clarklevis.dsh.shared.facade.VoiceInputInteraction
+import com.clarklevis.dsh.shared.facade.VoicePreviewPacer
 import com.clarklevis.dsh.shared.gateway.GatewayConnectionState
 import com.clarklevis.dsh.shared.projection.ConversationItem
 import com.clarklevis.dsh.shared.projection.ConversationItemKind
@@ -702,6 +718,16 @@ private fun ConversationPage(
     val sessionId = stateHolder.snapshot.selectedSessionId
     LaunchedEffect(sessionId) { stateHolder.fileUploads.select(sessionId, !stateHolder.isViewingTeamMember) }
     val bottomContentHeight = remember { mutableStateOf(160.dp) }
+    var voiceFlight by remember(stateHolder) { mutableStateOf<VoiceBubbleFlight?>(null) }
+    DisposableEffect(sessionId) {
+        onDispose { if (sessionId != null) voiceFlight = null }
+    }
+    LaunchedEffect(voiceFlight, stateHolder.messageSubmissionPending) {
+        val flight = voiceFlight ?: return@LaunchedEffect
+        if (!stateHolder.messageSubmissionPending && stateHolder.messageAcceptedRequestId != flight.target.requestId) {
+            voiceFlight = null
+        }
+    }
     var imagePreview by remember(sessionId) { mutableStateOf<ConversationImagePreviewRequest?>(null) }
     var galleryEntries by remember(sessionId) { mutableStateOf(emptyList<ConversationGalleryEntry>()) }
     var galleryRequestedBefore by remember(sessionId) { mutableStateOf<Int?>(null) }
@@ -748,6 +774,7 @@ private fun ConversationPage(
                 androidx.compose.runtime.key(sessionId) {
                     ConversationTimeline(
                         stateHolder = stateHolder,
+                        voiceFlight = voiceFlight,
                         bottomContentHeight = bottomContentHeight,
                         topContentInset = topContentInset,
                         scrollToBottomToken = scrollToBottomToken,
@@ -790,7 +817,7 @@ private fun ConversationPage(
                 hasLocalContent = stateHolder.snapshot.conversation.isNotEmpty()
             )
             AnimatedVisibility(
-                visible = showInitialHistoryOverlay,
+                visible = showInitialHistoryOverlay && !stateHolder.voiceInput.showsTranscript,
                 modifier = Modifier
                     .align(Alignment.Center)
                     .fillMaxSize()
@@ -886,12 +913,17 @@ private fun ConversationPage(
                                 modifier = Modifier.padding(horizontal = 14.dp)
                             )
                             WorkspaceChangesDock(stateHolder)
-                            Composer(stateHolder, onPickImage, onPickFile, onTakePhoto, onDismissInput)
+                            Composer(stateHolder, onPickImage, onPickFile, onTakePhoto, onDismissInput) {
+                                voiceFlight = it
+                                scrollToBottomToken += 1
+                            }
                         }
                     }
                 }
             }
-            VoiceOverlay(stateHolder.voiceInput)
+            VoiceOverlay(stateHolder.voiceInput, topContentInset, voiceFlight) { finished ->
+                if (voiceFlight === finished) voiceFlight = null
+            }
         }
     }
     imagePreview?.let { request ->
@@ -992,6 +1024,7 @@ internal fun ConversationBottomFade(
 @Composable
 private fun ConversationTimeline(
     stateHolder: AndroidSharedStateHolder,
+    voiceFlight: VoiceBubbleFlight?,
     bottomContentHeight: State<Dp>,
     topContentInset: Dp,
     scrollToBottomToken: Int,
@@ -1013,6 +1046,12 @@ private fun ConversationTimeline(
             stateHolder.localSearchIsFragment || stateHolder.localSearchIsOpening))
     }
     val items = presentation.items
+    val destination = remember(voiceFlight, items, selectedSessionId) {
+        voiceFlight?.let { flight ->
+            items.lastOrNull { it.kind == ConversationItemKind.USER &&
+                flight.target.matchesUserRow(selectedSessionId, it.id, it.text) }?.id
+        }
+    }
     val timelineEntries = presentation.entries
     val activeStreamingMessageId = presentation.streamingId
     val attachmentIdsByTimelineId = remember(timelineEntries) {
@@ -1020,9 +1059,11 @@ private fun ConversationTimeline(
             entry.id to entry.images.mapTo(mutableSetOf()) { it.attachmentId }
         }
     }
-    val hasInitialContent = timelineEntries.isNotEmpty() || selectedSessionIsRunning
+    val video = rememberComputerVideo(stateHolder, selectedSessionId)
+    val videoVisible = video.status.visible
+    val hasInitialContent = timelineEntries.isNotEmpty() || selectedSessionIsRunning || videoVisible
     val lastTimelineIndex = (
-        timelineEntries.lastIndex +
+        timelineEntries.lastIndex + (if (videoVisible) 1 else 0) +
             (if (selectedSessionIsRunning) 1 else 0)
     ).coerceAtLeast(0)
     val listState = rememberLazyListState(
@@ -1295,6 +1336,7 @@ private fun ConversationTimeline(
     }
     val hasStreamingItem = selectedSessionIsRunning
     LaunchedEffect(
+        videoVisible, video.status.phase,
         timelineEntries.size,
         items.lastOrNull()?.text?.length,
         initialPositionApplied,
@@ -1368,7 +1410,7 @@ private fun ConversationTimeline(
                 }
             }
     ) {
-        if (items.isEmpty() && latestItems.isEmpty() && (!selectedSessionIsRunning || stateHolder.offlineBrowsing) && !stateHolder.snapshot.selectedHistoryIsLoading) {
+        if (!videoVisible && items.isEmpty() && latestItems.isEmpty() && (!selectedSessionIsRunning || stateHolder.offlineBrowsing) && !stateHolder.snapshot.selectedHistoryIsLoading) {
             val error = stateHolder.snapshot.selectedHistoryError
             if (stateHolder.offlineBrowsing) {
                 Text(
@@ -1449,6 +1491,7 @@ private fun ConversationTimeline(
                             is ConversationTimelineEntry.Display -> when (val display = entry.entry) {
                                 is ConversationDisplayEntry.Message -> ConversationRow(
                                     item = display.item,
+                                    flight = voiceFlight.takeIf { display.item.id == destination },
                                     thumbnails = stateHolder.attachmentThumbnails,
                                     attachmentStates = stateHolder.attachmentStates,
                                     onRetryAttachment = stateHolder::retryAttachment,
@@ -1536,6 +1579,9 @@ private fun ConversationTimeline(
                             }
                         }
                     }
+                }
+                if (videoVisible) {
+                    item(key = "computer-video", contentType = "computer-video") { ComputerVideoCard(video) }
                 }
                 if (selectedSessionIsRunning) {
                     item(key = "deep-search-progress", contentType = "deep-search-progress") {
@@ -1786,7 +1832,8 @@ private fun Composer(
     onPickImage: () -> Unit,
     onPickFile: () -> Unit,
     onTakePhoto: () -> Unit,
-    onDismissInput: () -> Unit
+    onDismissInput: () -> Unit,
+    onVoiceSend: (VoiceBubbleFlight) -> Unit
 ) {
     val voice = stateHolder.voiceInput
     val hapticView = LocalView.current
@@ -1811,7 +1858,15 @@ private fun Composer(
         }
     }
     val focusManager = LocalFocusManager.current
-    VoiceInputBinding(voice, stateHolder::submitVoiceTranscript) { stateHolder.composerText = it }
+    val reduced = LocalUiEffectsReduced.current
+    VoiceInputBinding(voice, onSubmitTranscript = { context, text, preview ->
+        val previous = stateHolder.snapshot
+        val requestId = stateHolder.submitVoiceTranscript(context, text)
+        if (requestId != null && preview.isNotEmpty() && !reduced) {
+            val ids = previous.conversation.filter { it.kind == ConversationItemKind.USER }.map { it.id }
+            onVoiceSend(VoiceBubbleFlight(VoiceSendTarget(requestId, previous.selectedSessionId, text, ids), preview))
+        }
+    }, onFocusEditor = { requestTextFocus = true }) { stateHolder.composerText = it }
     LaunchedEffect(voice.state.inputBlocked, voice.state.voiceMode) {
         if (voice.state.inputBlocked || voice.state.voiceMode) {
             focusManager.clearFocus(force = true)
@@ -1841,6 +1896,8 @@ private fun Composer(
     }
     var inputIsFocused by remember { mutableStateOf(false) }
     val composerExpanded = inputIsFocused || voice.state.inputBlocked || voice.state.pendingTranscript != null
+    val showAction = composerExpanded || voice.state.supported || voice.state.voiceMode ||
+        stateHolder.showsSessionStopButton || composerHasContent
     val hasComposerAttachments = stateHolder.preparedImages.isNotEmpty() || stateHolder.fileUploads.preparing ||
         stateHolder.fileUploads.drafts.isNotEmpty()
     val quoteCount = draftQuotes.orEmpty().count { it.type == "quote" }
@@ -1962,7 +2019,8 @@ private fun Composer(
                 ) {
                     ComposerMorphLayout(
                         expanded = composerExpanded,
-                        keepActionWhenCollapsed = voice.state.supported || voice.state.voiceMode || stateHolder.showsSessionStopButton || composerHasContent,
+                        keepActionWhenCollapsed = true,
+                        actionWidth = if (showAction) 80.dp else 32.dp,
                         centerEditor = voice.state.voiceMode,
                         modifier = Modifier.testTag("composer-morph-layout"),
                         leading = {
@@ -2080,74 +2138,77 @@ private fun Composer(
                                         color = MaterialTheme.colorScheme.onSurfaceVariant
                                     )
                                 }
-                                ContextUsageRing(stateHolder)
                             }
                         },
                         action = {
-                            Box(
-                                Modifier.size(42.dp)
-                                    .alpha(
-                                        if (stateHolder.showsSessionStopButton) {
-                                            if (stateHolder.canCancelSelectedSession) 1f else 0.66f
-                                        } else 1f
-                                    )
-                                    .clip(CircleShape)
-                                    // 背景直接绘制圆形，避免半透明状态依赖图层裁剪后露出方形底色。
-                                    .background(DshColors.Ocean, CircleShape)
-                                    .clickable(
-                                        enabled = if (stateHolder.showsSessionStopButton) {
-                                            stateHolder.canCancelSelectedSession
-                                        } else {
-                                            !composerHasContent || stateHolder.canSend
-                                        },
-                                        onClick = if (stateHolder.showsSessionStopButton) {
-                                            stateHolder::cancelSelectedSession
-                                        } else if (composerHasContent) {
-                                            { stateHolder.sendMessage() }
-                                        } else {
-                                            {
-                                                modeSwitchFeedback.perform()
-                                                val enteringVoice = !voice.state.voiceMode
-                                                voice.setVoiceMode(enteringVoice)
-                                                if (enteringVoice) {
-                                                    focusManager.clearFocus(force = true)
-                                                    keyboardController?.hide()
-                                                } else {
-                                                    // 先让文字输入框重新挂载，再请求焦点。
-                                                    requestTextFocus = true
+                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                                ContextUsageRing(stateHolder)
+                                if (!showAction) return@Row
+                                Box(
+                                    Modifier.size(42.dp)
+                                        .alpha(
+                                            if (stateHolder.showsSessionStopButton) {
+                                                if (stateHolder.canCancelSelectedSession) 1f else 0.66f
+                                            } else 1f
+                                        )
+                                        .clip(CircleShape)
+                                        // 背景直接绘制圆形，避免半透明状态依赖图层裁剪后露出方形底色。
+                                        .background(DshColors.Ocean, CircleShape)
+                                        .clickable(
+                                            enabled = if (stateHolder.showsSessionStopButton) {
+                                                stateHolder.canCancelSelectedSession
+                                            } else {
+                                                !composerHasContent || stateHolder.canSend
+                                            },
+                                            onClick = if (stateHolder.showsSessionStopButton) {
+                                                stateHolder::cancelSelectedSession
+                                            } else if (composerHasContent) {
+                                                { stateHolder.sendMessage() }
+                                            } else {
+                                                {
+                                                    modeSwitchFeedback.perform()
+                                                    val enteringVoice = !voice.state.voiceMode
+                                                    voice.setVoiceMode(enteringVoice)
+                                                    if (enteringVoice) {
+                                                        focusManager.clearFocus(force = true)
+                                                        keyboardController?.hide()
+                                                    } else {
+                                                        // 先让文字输入框重新挂载，再请求焦点。
+                                                        requestTextFocus = true
+                                                    }
                                                 }
                                             }
-                                        }
-                                    )
-                                    .semantics {
-                                        contentDescription = if (stateHolder.showsSessionStopButton) {
-                                            appText("停止生成")
-                                        } else if (composerHasContent) {
-                                            appText("发送")
-                                        } else if (voice.state.voiceMode) {
-                                            appText("切换到文字输入")
-                                        } else {
-                                            appText("切换到语音输入")
-                                        }
-                                    }.testTag("composer-action"),
-                                contentAlignment = Alignment.Center
-                            ) {
-                                if (stateHolder.showsSessionStopButton) {
-                                    Box(
-                                        Modifier.size(14.dp)
-                                            .background(Color.White, RoundedCornerShape(3.dp))
-                                    )
-                                } else {
-                                    Icon(
-                                        painter = painterResource(
-                                            if (composerHasContent) R.drawable.ic_arrow_up
-                                            else if (voice.state.voiceMode) R.drawable.ic_composer_keyboard
-                                            else R.drawable.ic_voice_waveform
-                                        ),
-                                        contentDescription = null,
-                                        modifier = Modifier.size(24.dp),
-                                        tint = Color.White
-                                    )
+                                        )
+                                        .semantics {
+                                            contentDescription = if (stateHolder.showsSessionStopButton) {
+                                                appText("停止生成")
+                                            } else if (composerHasContent) {
+                                                appText("发送")
+                                            } else if (voice.state.voiceMode) {
+                                                appText("切换到文字输入")
+                                            } else {
+                                                appText("切换到语音输入")
+                                            }
+                                        }.testTag("composer-action"),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    if (stateHolder.showsSessionStopButton) {
+                                        Box(
+                                            Modifier.size(14.dp)
+                                                .background(Color.White, RoundedCornerShape(3.dp))
+                                        )
+                                    } else {
+                                        Icon(
+                                            painter = painterResource(
+                                                if (composerHasContent) R.drawable.ic_arrow_up
+                                                else if (voice.state.voiceMode) R.drawable.ic_composer_keyboard
+                                                else R.drawable.ic_voice_waveform
+                                            ),
+                                            contentDescription = null,
+                                            modifier = Modifier.size(24.dp),
+                                            tint = Color.White
+                                        )
+                                    }
                                 }
                             }
                         }
@@ -2170,7 +2231,7 @@ private fun Composer(
 }
 
 @Composable
-internal fun PreparedImagePreview(image: AndroidPreparedImage, onRemove: () -> Unit) {
+internal fun PreparedImagePreview(image: AndroidPreparedImage, squareSide: Dp? = null, onRemove: () -> Unit) {
     val preview by produceState<PreparedImagePreviewState>(PreparedImagePreviewState.Loading, image.outgoing.base64Data) {
         val bytes = withContext(Dispatchers.IO) {
             runCatching { Base64.decode(image.outgoing.base64Data, Base64.NO_WRAP) }.getOrNull()
@@ -2180,10 +2241,11 @@ internal fun PreparedImagePreview(image: AndroidPreparedImage, onRemove: () -> U
     }
     val shape = RoundedCornerShape(10.dp)
     val scale = 72f / maxOf(image.width, image.height, 1)
-    val previewWidth = (image.width * scale).coerceAtLeast(1f).dp
-    val previewHeight = (image.height * scale).coerceAtLeast(1f).dp
+    val previewWidth = squareSide ?: (image.width * scale).coerceAtLeast(1f).dp
+    val previewHeight = squareSide ?: (image.height * scale).coerceAtLeast(1f).dp
+    val removeOffset = if (squareSide == null) 5.dp else 0.dp
     Box(
-        Modifier.padding(top = 5.dp, end = 5.dp)
+        Modifier.padding(top = removeOffset, end = removeOffset)
             .size(width = maxOf(20.dp, previewWidth), height = maxOf(20.dp, previewHeight))
             .background(DshColors.Ocean.copy(alpha = 0.11f), shape),
         contentAlignment = Alignment.Center
@@ -2193,14 +2255,23 @@ internal fun PreparedImagePreview(image: AndroidPreparedImage, onRemove: () -> U
                 bitmap = state.bitmap,
                 contentDescription = image.outgoing.name ?: appText("待发送图片"),
                 modifier = Modifier.align(Alignment.TopEnd).size(previewWidth, previewHeight).clip(shape),
-                contentScale = ContentScale.Fit
+                contentScale = if (squareSide == null) ContentScale.Fit else ContentScale.Crop
             )
-            PreparedImagePreviewState.Loading -> Text(appText("正在加载图片…"), fontSize = 10.sp)
-            PreparedImagePreviewState.Unavailable -> Text(appText("无法预览图片"), fontSize = 10.sp)
+            PreparedImagePreviewState.Loading -> if (squareSide == null) {
+                Text(appText("正在加载图片…"), fontSize = 10.sp)
+            } else {
+                CircularProgressIndicator(Modifier.size(16.dp).semantics { contentDescription = appText("正在加载图片…") },
+                    strokeWidth = 1.5.dp)
+            }
+            PreparedImagePreviewState.Unavailable -> if (squareSide == null) {
+                Text(appText("无法预览图片"), fontSize = 10.sp)
+            } else {
+                Icon(painterResource(R.drawable.ic_process_warning), appText("无法预览图片"), Modifier.size(18.dp))
+            }
         }
         Box(
             modifier = Modifier.align(Alignment.TopEnd)
-                .offset(x = 5.dp, y = (-5).dp)
+                .offset(x = removeOffset, y = -removeOffset)
                 .size(20.dp)
                 .clip(CircleShape)
                 .background(Color.Black.copy(alpha = 0.68f))
@@ -2936,6 +3007,7 @@ private class ComposerPopupPositionProvider(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun ContextUsageRing(stateHolder: AndroidSharedStateHolder) {
     val snapshot = stateHolder.snapshot.contextSnapshot
@@ -2946,7 +3018,7 @@ private fun ContextUsageRing(stateHolder: AndroidSharedStateHolder) {
         (pressure.pressureTokens ?: 0).toFloat() / contextWindow
     } else 0f
     Box(
-        Modifier.size(32.dp)
+        Modifier.width(32.dp).height(42.dp)
             .clickable(role = androidx.compose.ui.semantics.Role.Button) {
                 expanded = true
                 stateHolder.refreshContextUsage()
@@ -2957,51 +3029,53 @@ private fun ContextUsageRing(stateHolder: AndroidSharedStateHolder) {
     ) {
         CircularProgressIndicator(
             progress = { progress.coerceIn(0f, 1f) },
-            modifier = Modifier.size(18.dp),
+            modifier = Modifier.size(21.dp),
             strokeWidth = 3.dp,
             color = DshColors.Ocean,
             trackColor = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.22f)
         )
-        ComposerPopupMenu(
+        ComposerGlassPopover(
             expanded = expanded,
-            onDismissRequest = { expanded = false },
-            width = 300.dp,
-            alignment = Alignment.BottomEnd,
-            horizontalCompensation = 0.dp
+            onDismiss = { expanded = false },
+            testTag = "context-usage-popover",
+            alignToEnd = false,
+            contentPadding = PaddingValues(18.dp),
+            arrangement = Arrangement.spacedBy(14.dp)
         ) {
-            Column(
-                Modifier.padding(horizontal = 18.dp, vertical = 10.dp).testTag("context-usage-popover"),
-                verticalArrangement = Arrangement.spacedBy(14.dp)
+            FlowRow(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalArrangement = Arrangement.spacedBy(4.dp)
             ) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text(appText("上下文已用"), color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 14.sp)
-                    Spacer(Modifier.width(8.dp))
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(appText("上下文已用"), color = MaterialTheme.colorScheme.onSurfaceVariant)
                     Text(
                         if (contextWindow != null && contextWindow > 0 && pressure.pressureTokens != null)
                             "${kotlin.math.round(progress.coerceIn(0f, 1f) * 100).toInt()}%" else "—",
                         fontWeight = FontWeight.SemiBold
                     )
-                    Spacer(Modifier.weight(1f))
-                    Text("${contextTokenCount(pressure?.pressureTokens?.toLong())} / ${contextTokenCount(contextWindow?.toLong())}", fontSize = 12.sp)
                 }
-                LinearProgressIndicator(
-                    progress = { progress.coerceIn(0f, 1f) },
-                    modifier = Modifier.fillMaxWidth(),
-                    color = DshColors.Ocean
-                )
-                val breakdown = snapshot?.breakdown
-                val usage = snapshot?.tokenUsage
-                if (breakdown != null) {
-                    ContextUsageRow(appText("系统提示词"), breakdown.systemTokens?.toLong(), Color.Gray)
-                    ContextUsageRow(appText("工具"), breakdown.toolsTokens?.toLong(), Color(0xFF8055CF))
-                    ContextUsageRow(appText("对话消息"), breakdown.messageTokens?.toLong(), DshColors.Ocean)
-                } else if (usage != null) {
-                    ContextUsageRow(appText("未缓存输入"), usage.uncachedInputTokens, DshColors.Ocean)
-                    ContextUsageRow(appText("缓存读取"), usage.cacheReadTokens, Color(0xFF8055CF))
-                    ContextUsageRow(appText("模型输出"), usage.outputTokens, Color(0xFFE18B38))
-                } else {
-                    Text(appText("暂无上下文用量明细"), color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 13.sp)
-                }
+                val used = contextTokenCount(pressure?.pressureTokens?.toLong())
+                val total = contextTokenCount(contextWindow?.toLong()).removePrefix("~")
+                Text("$used / $total", fontSize = 15.sp)
+            }
+            LinearProgressIndicator(
+                progress = { progress.coerceIn(0f, 1f) },
+                modifier = Modifier.fillMaxWidth(),
+                color = DshColors.Ocean
+            )
+            val breakdown = snapshot?.breakdown
+            val usage = snapshot?.tokenUsage
+            if (breakdown != null) {
+                ContextUsageRow(appText("系统提示词"), breakdown.systemTokens?.toLong(), Color.Gray)
+                ContextUsageRow(appText("工具"), breakdown.toolsTokens?.toLong(), Color(0xFF8055CF))
+                ContextUsageRow(appText("对话消息"), breakdown.messageTokens?.toLong(), DshColors.Ocean)
+            } else if (usage != null) {
+                ContextUsageRow(appText("未缓存输入"), usage.uncachedInputTokens, DshColors.Ocean)
+                ContextUsageRow(appText("缓存读取"), usage.cacheReadTokens, Color(0xFF8055CF))
+                ContextUsageRow(appText("模型输出"), usage.outputTokens, Color(0xFFE18B38))
+            } else {
+                Text(appText("暂无上下文用量明细"), color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 13.sp)
             }
         }
     }
@@ -3019,6 +3093,7 @@ private fun ContextUsageRow(title: String, tokens: Long?, color: Color) {
 
 private fun contextTokenCount(value: Long?): String = when {
     value == null -> "—"
+    value >= 1_000_000 && value % 1_000_000 == 0L -> "~${value / 1_000_000}M"
     value >= 1_000_000 -> "~" + String.format(java.util.Locale.ROOT, "%.1fM", value / 1_000_000.0)
     value >= 1_000 -> "~" + String.format(java.util.Locale.ROOT, "%.1fK", value / 1_000.0)
     else -> "~$value"
@@ -3027,6 +3102,7 @@ private fun contextTokenCount(value: Long?): String = when {
 @Composable
 private fun ConversationRow(
     item: ConversationItem,
+    flight: VoiceBubbleFlight?,
     thumbnails: Map<String, ImageBitmap>,
     attachmentStates: Map<String, AttachmentLoadState>,
     onRetryAttachment: (String) -> Unit,
@@ -3038,7 +3114,8 @@ private fun ConversationRow(
             thumbnails,
             attachmentStates,
             onRetryAttachment,
-            onPreviewImages
+            onPreviewImages,
+            flight
         )
         ConversationItemKind.GENERATED_IMAGES -> Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.CenterStart) {
             UserAttachmentPreview(item.images, thumbnails, attachmentStates, onRetryAttachment, onPreviewImages, stacked = false)
@@ -3338,11 +3415,12 @@ internal fun UserMessage(
     thumbnails: Map<String, ImageBitmap>,
     states: Map<String, AttachmentLoadState>,
     onRetry: (String) -> Unit,
-    onPreviewImages: (List<GatewayImageAttachment>, Int) -> Unit
+    onPreviewImages: (List<GatewayImageAttachment>, Int) -> Unit,
+    flight: VoiceBubbleFlight? = null
 ) {
     val isDark = isSystemInDarkTheme()
     Column(
-        Modifier.fillMaxWidth().padding(start = 34.dp, top = 12.dp, bottom = 12.dp),
+        Modifier.fillMaxWidth().voiceReveal(flight).padding(start = 34.dp, top = 12.dp, bottom = 12.dp),
         horizontalAlignment = Alignment.End,
         verticalArrangement = Arrangement.spacedBy(8.dp)
     ) {
@@ -3372,10 +3450,10 @@ internal fun UserMessage(
             ) {
                 val parts = item.textParts
                 if (parts?.any { it.type == "quote" } == true) {
-                    SentReplyBubble(parts)
+                    SentReplyBubble(parts, Modifier.voiceDestination(flight))
                 } else DshMarkdownText(
                     markdown = item.text,
-                    modifier = Modifier
+                    modifier = Modifier.voiceDestination(flight)
                         .userMessageBubbleBackground(RoundedCornerShape(15.dp), isDark)
                         .padding(horizontal = 14.dp, vertical = 10.dp)
                         .testTag("user-text-bubble"),
@@ -3394,12 +3472,13 @@ internal data class UserAttachmentPreviewSize(val width: Dp, val height: Dp)
 internal fun userSingleAttachmentPreviewSize(
     sourceWidth: Int,
     sourceHeight: Int,
-    availableWidth: Dp
+    availableWidth: Dp,
+    maximumSide: Dp = 320.dp
 ): UserAttachmentPreviewSize {
     val safeWidth = sourceWidth.coerceAtLeast(1).toFloat()
     val safeHeight = sourceHeight.coerceAtLeast(1).toFloat()
-    val maximumWidth = minOf(320.dp, availableWidth)
-    val maximumHeight = 320.dp
+    val maximumWidth = minOf(maximumSide, availableWidth)
+    val maximumHeight = maximumSide
     val scale = minOf(
         1f,
         maximumWidth.value / safeWidth,
@@ -3412,7 +3491,7 @@ internal fun userSingleAttachmentPreviewSize(
 }
 
 @Composable
-private fun UserAttachmentPreview(
+internal fun UserAttachmentPreview(
     attachments: List<GatewayImageAttachment>,
     thumbnails: Map<String, ImageBitmap>,
     states: Map<String, AttachmentLoadState>,
@@ -3489,11 +3568,15 @@ private fun UserAttachmentPreview(
                     text = appText("%1\$s张", attachments.size),
                     modifier = Modifier
                         .align(Alignment.BottomEnd)
+                        .padding(end = cardOffset * visibleAttachments.lastIndex)
                         .padding(6.dp)
                         .background(Color.Black.copy(alpha = 0.58f), RoundedCornerShape(12.dp))
-                        .padding(horizontal = 8.dp, vertical = 4.dp),
+                        .widthIn(min = 45.dp).heightIn(min = 26.dp)
+                        .padding(horizontal = 6.dp, vertical = 3.dp),
                     color = Color.White,
+                    textAlign = TextAlign.Center,
                     fontSize = 12.sp,
+                    lineHeight = 16.sp,
                     fontWeight = FontWeight.SemiBold
                 )
             }
@@ -3517,6 +3600,8 @@ private fun UserAttachmentImage(
     Box(
         modifier = modifier
             .clip(shape)
+            // 叠放时遮住下层卡片的加载提示和图片，避免透明区域透出多份内容。
+            .then(if (borderWidth > 0.dp) Modifier.background(MaterialTheme.colorScheme.surface) else Modifier)
             .background(MaterialTheme.colorScheme.onSurface.copy(alpha = 0.06f))
             .then(
                 if (borderWidth > 0.dp) Modifier.border(borderWidth, MaterialTheme.colorScheme.surface, shape)
@@ -4243,10 +4328,12 @@ private fun SpeechButton(id: String, texts: List<String>) {
 @Composable
 internal fun VoiceInputBinding(
     voice: AndroidVoiceInputAdapter,
-    onSubmitTranscript: (String, String) -> Unit,
+    onSubmitTranscript: (String, String, String) -> Unit,
+    onFocusEditor: () -> Unit,
     onDraftUpdate: (String) -> Unit
 ) {
     val submit by rememberUpdatedState(onSubmitTranscript)
+    val focus by rememberUpdatedState(onFocusEditor)
     val update by rememberUpdatedState(onDraftUpdate)
     val hapticView = LocalView.current
     val lifecycleOwner = LocalLifecycleOwner.current
@@ -4263,7 +4350,8 @@ internal fun VoiceInputBinding(
             feedbackType?.let { hapticView.performHapticFeedback(it) }
         }
         voice.onDraftUpdate = { update(it) }
-        voice.onSubmitTranscript = { context, text -> submit(context, text) }
+        voice.onFocusEditor = { focus() }
+        voice.onSubmitTranscript = { context, text, preview -> submit(context, text, preview) }
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_PAUSE) voice.suspendCapture()
             if (event == Lifecycle.Event.ON_RESUME) voice.resumeCapture()
@@ -4274,6 +4362,7 @@ internal fun VoiceInputBinding(
             voice.leave()
             voice.onPermissionNeeded = null
             voice.onDraftUpdate = null
+            voice.onFocusEditor = null
             voice.onSubmitTranscript = null
             voice.onHapticFeedback = null
         }
@@ -4289,9 +4378,52 @@ internal fun VoiceInputBinding(
     }
 }
 
+private val AndroidVoiceInputAdapter.showsTranscript: Boolean
+    get() = state.overlayVisible && state.liveTranscript.isNotEmpty()
+
+internal class VoiceBubbleFlight(val target: VoiceSendTarget, val preview: String) {
+    val fraction = Animatable(0f)
+    var destination by mutableStateOf<Rect?>(null)
+    val progress get() = VoiceInputInteraction.bubbleProgress(fraction.value.toDouble()).toFloat()
+    val reveal get() = VoiceInputInteraction.bubbleReveal(fraction.value.toDouble()).toFloat()
+}
+
+internal fun Modifier.voiceDestination(flight: VoiceBubbleFlight?): Modifier =
+    if (flight == null) this else onGloballyPositioned {
+        flight.destination = Rect(it.positionInRoot(), it.size.toSize())
+    }
+
+internal fun Modifier.voiceReveal(flight: VoiceBubbleFlight?): Modifier =
+    if (flight == null) this else graphicsLayer { alpha = flight.reveal }
+
 @Composable
-internal fun androidx.compose.foundation.layout.BoxScope.VoiceOverlay(voice: AndroidVoiceInputAdapter) {
+internal fun androidx.compose.foundation.layout.BoxScope.VoiceOverlay(
+    voice: AndroidVoiceInputAdapter, topInset: Dp, flight: VoiceBubbleFlight? = null,
+    onFlightEnd: ((VoiceBubbleFlight) -> Unit)? = null,
+) {
     val density = LocalDensity.current
+    val state = voice.state
+    val preview = when {
+        state.overlayVisible -> state.liveTranscript
+        flight != null -> flight.preview
+        onFlightEnd != null -> state.releasePreview
+        else -> ""
+    }
+    LaunchedEffect(flight, state.overlayVisible) {
+        if (flight == null) return@LaunchedEffect
+        try {
+            if (state.overlayVisible || coroutineContext[MotionDurationScale]?.scaleFactor == 0f) return@LaunchedEffect
+            withTimeoutOrNull(flight.target.layoutTimeoutMs) {
+                snapshotFlow { flight.destination }.first { it != null }
+            } ?: return@LaunchedEffect
+            flight.fraction.animateTo(1f, tween(VoiceInputInteraction.BUBBLE_SEND_MILLISECONDS, easing = LinearEasing))
+        } finally {
+            onFlightEnd?.invoke(flight)
+        }
+    }
+    if (preview.isNotEmpty()) {
+        VoicePreview(preview, topInset, Modifier.matchParentSize().zIndex(2.5f), state.overlayVisible, flight)
+    }
     AnimatedVisibility(
         visible = voice.state.overlayVisible,
         modifier = Modifier.align(Alignment.BottomCenter)
@@ -4307,5 +4439,118 @@ internal fun androidx.compose.foundation.layout.BoxScope.VoiceOverlay(voice: And
             voice = voice,
             modifier = Modifier.fillMaxSize()
         )
+    }
+}
+
+@Composable
+private fun typedVoicePreview(text: String, reduced: Boolean): String {
+    // 使用系统字素边界，避免把表情、组合字符拆到不同帧。回包修订只更新已显示的前缀。
+    val boundaries = remember(text) {
+        val iterator = android.icu.text.BreakIterator.getCharacterInstance()
+        iterator.setText(text)
+        generateSequence(iterator.first()) { iterator.next().takeUnless { it == android.icu.text.BreakIterator.DONE } }.toList()
+    }
+    val total = boundaries.lastIndex
+    val pacer = remember { VoicePreviewPacer() }
+    var shown by remember { mutableIntStateOf(0) }
+    // 旧任务刚好结束时，下一版也必须能唤醒显示。修订替换整段，限速时钟跨版本保留。
+    LaunchedEffect(text, reduced) {
+        if (reduced || coroutineContext[MotionDurationScale]?.scaleFactor == 0f) {
+            shown = total
+            return@LaunchedEffect
+        }
+        shown = minOf(shown, total)
+        while (shown < total) {
+            withFrameNanos { shown = pacer.advance(shown, total, it / 1_000_000L) }
+        }
+    }
+    return if (reduced) text else text.substring(0, boundaries[shown.coerceAtMost(total)])
+}
+
+@Composable
+private fun VoicePreview(text: String, topInset: Dp, modifier: Modifier, recording: Boolean, flight: VoiceBubbleFlight?) {
+    val reduced = LocalUiEffectsReduced.current
+    val displayed = typedVoicePreview(text, reduced)
+    val entrance = remember { Animatable(0f) }
+    LaunchedEffect(reduced) {
+        if (reduced) entrance.snapTo(1f)
+        else entrance.animateTo(1f, tween(180, easing = LinearOutSlowInEasing))
+    }
+    val dim = remember { Animatable(1f) }
+    LaunchedEffect(recording) {
+        if (!recording) dim.animateTo(0f, tween(if (reduced) 0 else 180))
+    }
+    var origin by remember { mutableStateOf(Offset.Zero) }
+    BoxWithConstraints(
+        modifier.onGloballyPositioned { origin = it.positionInRoot() }
+            .drawBehind { drawRect(Color.Black.copy(alpha = 0.30f * entrance.value * dim.value)) },
+        contentAlignment = Alignment.Center,
+    ) {
+        // 固定预览字号。玻璃只采样会话正文，底部蓝色动画独立绘制。
+        val density = Density(LocalDensity.current.density, fontScale = 1f)
+        val inset = if (maxHeight < 440.dp) 12.dp else 18.dp
+        val bottom = maxHeight * (1f - VoiceInputInteraction.OVERLAY_HEIGHT_FRACTION.toFloat())
+        val height = (bottom - topInset - 16.dp).coerceIn(1.dp, (maxHeight * 0.42f).coerceAtLeast(1.dp))
+        val scroll = rememberScrollState()
+        val center = with(density) { Offset(maxWidth.toPx() / 2, (bottom - height / 2).toPx()) }
+        val t = flight?.progress ?: 0f
+        val target = flight?.destination
+        val shift = if (target == null) Offset.Zero else (target.center - origin - center) * t
+        CompositionLocalProvider(LocalDensity provides density) {
+            ComposerGlassSurface(
+                modifier = Modifier.offset(y = bottom - height / 2 - maxHeight / 2)
+                    .graphicsLayer {
+                        translationX = shift.x
+                        translationY = shift.y
+                        alpha = entrance.value * (1f - (flight?.reveal ?: 0f))
+                        scaleX = 0.72f + 0.28f * entrance.value
+                        scaleY = scaleX
+                    }
+                    .widthIn(max = (maxWidth - 44.dp).coerceIn(1.dp, 580.dp))
+                    .heightIn(max = height)
+                    .testTag("voice-live-window"),
+                shape = RoundedCornerShape((24 - 4 * t).dp),
+                surfaceTint = if (isSystemInDarkTheme()) Color(0xFF28282A) else Color(0xFFD8D8DC),
+                edgeTint = Color.White.copy(alpha = 0.35f),
+            ) {
+                Text(
+                    displayed,
+                    // 文字保持原始换行，玻璃外框独立变形，落位时由实际消息接替。
+                    Modifier.layout { measurable, constraints ->
+                        val child = measurable.measure(constraints)
+                        val width = child.width + (((target?.width ?: child.width.toFloat()) - child.width) * t).toInt()
+                        val height = child.height + (((target?.height ?: child.height.toFloat()) - child.height) * t).toInt()
+                        val fit = minOf(1f, ((target?.width ?: 0f) - 24.dp.toPx()).coerceAtLeast(1f) /
+                            (child.width - 44.dp.toPx()).coerceAtLeast(1f))
+                        layout(width, height) {
+                            child.placeWithLayer((width - child.width) / 2, (height - child.height) / 2) {
+                                scaleX = 1f - (1f - fit) * t
+                                scaleY = scaleX
+                                alpha = VoiceInputInteraction.bubblePreviewAlpha(flight?.fraction?.value?.toDouble() ?: 0.0).toFloat()
+                            }
+                        }
+                    }.then(if (reduced) Modifier else Modifier.animateContentSize(
+                        spring(dampingRatio = 1f, stiffness = 1878f), alignment = Alignment.Center,
+                    ))
+                        .padding(horizontal = 22.dp, vertical = inset)
+                        .graphicsLayer { compositingStrategy = CompositingStrategy.Offscreen }
+                        .drawWithContent {
+                            drawContent()
+                            if (scroll.maxValue > 0) {
+                                drawRect(
+                                    Brush.verticalGradient(0f to Color.Transparent, 0.08f to Color.Black),
+                                    blendMode = BlendMode.DstIn,
+                                )
+                            }
+                        }
+                        .verticalScroll(scroll, enabled = false, reverseScrolling = true)
+                        .semantics { contentDescription = text }
+                        .testTag("voice-live-transcript"),
+                    color = MaterialTheme.colorScheme.onSurface,
+                    fontSize = 22.sp, lineHeight = 28.sp,
+                    fontWeight = FontWeight.Medium, textAlign = TextAlign.Center,
+                )
+            }
+        }
     }
 }

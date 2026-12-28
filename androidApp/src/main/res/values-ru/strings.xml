@@ -19,4 +19,5 @@
     <string name="agent_execution_completed_notification_body">%1$s: Агент завершил эту задачу</string>
     <string name="agent_execution_failed_notification_title">Ошибка выполнения</string>
     <string name="agent_execution_failed_notification_body">%1$s: Откройте приложение, чтобы посмотреть результат</string>
+    <string name="bot_message_notification_title">Новое сообщение</string>
 </resources>

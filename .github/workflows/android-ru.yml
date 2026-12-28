@@ -3,7 +3,7 @@ name: Build Whaleness RU Android APK
 on:
   workflow_dispatch:
   push:
-    branches: [ru-localization]
+    branches: [ru-1.9.3]
 
 permissions:
   contents: read
@@ -85,7 +85,7 @@ jobs:
       - name: Upload APKs
         uses: actions/upload-artifact@v4
         with:
-          name: whaleness-ru-1.9.1-apk
+          name: whaleness-ru-1.9.3-apk
           path: |
             androidApp/build/outputs/apk/release/*.apk
             androidApp/build/outputs/apk/release/SHA256SUMS.txt

@@ -91,13 +91,58 @@ struct ComposerCameraPicker: UIViewControllerRepresentable {
 
 #if DEBUG
 struct ComposerCameraUITestHarness: View {
-    @StateObject private var store = AppStore(gatewayLocalID: "composer-camera-ui-test", chatHistoryCache: nil)
+    // 测试传输只模拟语音、历史和消息。不要让无关的控制请求超时弹窗打断长按。
+    @StateObject private var store = AppStore(gatewayLocalID: "composer-camera-ui-test",
+        backgroundExecutionController: AgentBackgroundExecutionController(application: UIApplication.shared),
+        sessionControlRequestTimeout: .seconds(60), chatHistoryCache: nil)
     @State private var activeView = 0
+
+    private func prepareVoiceSession() async {
+        func receive(_ json: String) {
+            if let frame = try? GatewayWireDecoder.decode(Data(json.utf8)) { store.gateway.onFrame?(frame) }
+        }
+        store.gateway.installConnectedTransportForTesting { [weak store] json in
+            guard let request = try? JSONSerialization.jsonObject(with: Data(json.utf8)) as? [String: Any],
+                  request["type"] as? String == "message", let id = request["requestId"] as? String,
+                  let text = request["text"] as? String else { return }
+            Task { @MainActor in
+                guard let store else { return }
+                try? await Task.sleep(for: .milliseconds(100))
+                if let sent = try? GatewayWireDecoder.decode(Data(#"{"kind":"sent","sessionId":"voice-workspace","requestId":"\#(id)"}"#.utf8)) {
+                    store.gateway.onFrame?(sent)
+                }
+                // 普通会话的事件独立于发送回执，可晚于本地行的布局等待窗口。
+                try? await Task.sleep(for: .milliseconds(650))
+                let event: [String: Any] = ["kind": "event", "sessionId": "voice-workspace", "seq": 2, "time": 102,
+                    "event": ["type": "user/message", "text": text, "source": "user"]]
+                if let data = try? JSONSerialization.data(withJSONObject: event), let frame = try? GatewayWireDecoder.decode(data) {
+                    store.gateway.onFrame?(frame)
+                }
+            }
+        }
+        let session = SessionSummary(id: "voice-workspace", title: "Voice", lastActivity: .now, isRunning: false, hasUnread: false)
+        _ = await store.prepareConversation(for: session)
+        receive(#"{"kind":"hello","historyFormatVersion":3,"capabilities":["speech-input-v1"]}"#)
+        await store.awaitPendingKMPEventDeliveriesForTesting()
+        let sample = "来体验一下更丝滑流畅的语音录入吧。" // i18n-ignore: 重复发送测试样本
+        receive(#"""
+        {"kind":"history","sessionId":"voice-workspace","historyFormatVersion":3,"hasMore":false,
+         "events":[{"type":"user/message","seq":1,"time":101,"data":{
+            "content":[{"type":"text","text":"\#(sample)"}],"source":{"kind":"user"}}}],
+         "projections":{"asOfSeq":1,"values":{
+            "contextPressure":{"pressureTokens":250000,"contextWindow":1000000},
+            "contextBreakdown":{"systemTokens":5900,"toolsTokens":26900,"messageTokens":217200}}}}
+        """#)
+    }
 
     var body: some View {
         ConversationView(activeView: $activeView)
             .environmentObject(store)
             .task {
+                if ProcessInfo.processInfo.environment["DSH_WORKSPACE_VOICE_TEST"] == "1" {
+                    await prepareVoiceSession()
+                    return
+                }
                 let hello = Data(#"{"kind":"hello","authenticated":true,"protocol":3,"capabilities":["images"]}"#.utf8)
                 if let frame = try? GatewayWireDecoder.decode(hello) { store.gateway.onFrame?(frame) }
             }
@@ -189,6 +234,9 @@ struct SlashCommandTextView: UIViewRepresentable {
         textView.onFocusWillChange = { [weak coordinator = context.coordinator] focused in
             coordinator?.nativeFocusWillChange(focused)
         }
+        textView.onAttach = { [weak coordinator = context.coordinator] view in
+            coordinator?.synchronizeFocus(view)
+        }
         textView.backgroundColor = .clear
         textView.isScrollEnabled = false
         textView.textContainerInset = .zero
@@ -237,6 +285,7 @@ struct SlashCommandTextView: UIViewRepresentable {
     static func dismantleUIView(_ uiView: CommandTextView, coordinator: Coordinator) {
         uiView.delegate = nil
         uiView.onFocusWillChange = nil
+        uiView.onAttach = nil
         uiView.onPasteAttachments = nil
     }
 
@@ -264,6 +313,8 @@ struct SlashCommandTextView: UIViewRepresentable {
 
         func synchronizeFocus(_ textView: UITextView) {
             let requestedFocus = parent.isFocused
+            // 从按住说话切换回编辑器时，等原生控件挂到窗口后再消费聚焦请求。
+            if requestedFocus && textView.window == nil { return }
             // 只执行发生变化的显式请求；普通刷新可能仍携带原生编辑前的旧 Binding 值。
             guard lastRenderedFocus != requestedFocus else { return }
             lastRenderedFocus = requestedFocus
@@ -322,7 +373,9 @@ struct ComposerMorphLayout: Layout {
     private let targetExpanded: Bool
     private let textLineHeight: CGFloat
     private let centerEditor: Bool
-    init(expansion: CGFloat, keepActionWhenCollapsed: Bool = false, centerEditor: Bool = false) {
+    private let actionWidth: CGFloat
+    init(expansion: CGFloat, keepActionWhenCollapsed: Bool = false, centerEditor: Bool = false, actionWidth: CGFloat = 42) {
+        self.actionWidth = actionWidth
         self.centerEditor = centerEditor
         self.expansion = expansion
         self.keepActionWhenCollapsed = keepActionWhenCollapsed
@@ -344,7 +397,7 @@ struct ComposerMorphLayout: Layout {
 
     private func metrics(width: CGFloat, subviews: Subviews, cache: inout Cache) -> (CGFloat, CGFloat, CGFloat) {
         let progress = min(1, max(0, expansion))
-        let compactActionSpace: CGFloat = keepActionWhenCollapsed ? 48 : 0
+        let compactActionSpace: CGFloat = keepActionWhenCollapsed ? actionWidth + 6 : 0
         let editorWidth = max(1, width - (44 + compactActionSpace) * (1 - progress))
         // 只在内容、宽度或展开目标变化时测量自然高度；收起时保留展开高度，
         // 防止原生编辑器切回单行后让外框在第一帧直接变小。
@@ -376,9 +429,9 @@ struct ComposerMorphLayout: Layout {
                           anchor: centerEditor ? .leading : .topLeading,
                           proposal: ProposedViewSize(width: editorWidth, height: editorHeight))
         subviews[2].place(at: CGPoint(x: bounds.minX + 39, y: rowY), anchor: .topLeading,
-                          proposal: ProposedViewSize(width: max(1, bounds.width - 88), height: 42))
-        subviews[3].place(at: CGPoint(x: bounds.maxX - 42, y: rowY), anchor: .topLeading,
-                          proposal: ProposedViewSize(width: 42, height: 42))
+                          proposal: ProposedViewSize(width: max(1, bounds.width - 46 - actionWidth), height: 42))
+        subviews[3].place(at: CGPoint(x: bounds.maxX - actionWidth, y: rowY), anchor: .topLeading,
+                          proposal: ProposedViewSize(width: actionWidth, height: 42))
     }
 }
 
@@ -419,6 +472,7 @@ struct VoiceComposerTextInput: View {
 struct VoiceHoldInput: UIViewRepresentable {
     let state: SharedVoiceInputSnapshot
     let voice: VoiceInputAdapter
+    var onImageHold: (() -> Void)? = nil
     var onHoldingChanged: (Bool) -> Void = { _ in }
 
     func makeUIView(context: Context) -> UILabel {
@@ -428,14 +482,20 @@ struct VoiceHoldInput: UIViewRepresentable {
         label.textColor = .label
         label.isAccessibilityElement = true
         label.accessibilityTraits = .button
-        label.accessibilityIdentifier = "composer-voice-hold"
         let gesture = VoiceHoldGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.changed(_:)))
-        gesture.minimumPressDuration = Double(VoiceInputInteraction.shared.LONG_PRESS_MILLISECONDS) / 1000
-        gesture.onTouchDown = { [weak coordinator = context.coordinator] in
-            guard let coordinator, coordinator.canBegin else { return }
-            coordinator.parent.voice.touchDown()
+        if onImageHold != nil {
+            gesture.minimumPressDuration = Double(VoiceInputInteraction.shared.IMAGE_LONG_PRESS_MILLISECONDS) / 1000
+            let tap = UITapGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.shortPress))
+            tap.require(toFail: gesture)
+            label.addGestureRecognizer(tap)
+        } else {
+            gesture.minimumPressDuration = Double(VoiceInputInteraction.shared.LONG_PRESS_MILLISECONDS) / 1000
+            gesture.onTouchDown = { [weak coordinator = context.coordinator] in
+                guard let coordinator, coordinator.canBegin else { return }
+                coordinator.parent.voice.touchDown()
+            }
+            gesture.onTouchFinished = { [weak coordinator = context.coordinator] in coordinator?.parent.voice.touchFinished() }
         }
-        gesture.onTouchFinished = { [weak coordinator = context.coordinator] in coordinator?.parent.voice.touchFinished() }
         gesture.delegate = context.coordinator
         label.addGestureRecognizer(gesture)
         return label
@@ -443,15 +503,16 @@ struct VoiceHoldInput: UIViewRepresentable {
 
     func updateUIView(_ label: UILabel, context: Context) {
         context.coordinator.parent = self
-        label.text = String(localized: "按住说话")
-        label.accessibilityLabel = label.text
+        label.accessibilityLabel = String(localized: "按住说话")
+        label.text = onImageHold == nil ? label.accessibilityLabel : nil
+        label.accessibilityIdentifier = onImageHold == nil ? "composer-voice-hold" : "bot.image-voice"
         label.font = .appPreferredFont(forTextStyle: .body)
     }
 
     // 保留整行触摸宽度，但高度只取单行内容，避免吸收会话页面的剩余空间。
     func sizeThatFits(_ proposal: ProposedViewSize, uiView: UILabel, context: Context) -> CGSize? {
         guard let width = proposal.width, width > 0 else { return nil }
-        return CGSize(width: width, height: max(38, ceil(uiView.font.lineHeight)))
+        return CGSize(width: width, height: onImageHold == nil ? max(38, ceil(uiView.font.lineHeight)) : 42)
     }
 
     static func dismantleUIView(_ uiView: UILabel, coordinator: Coordinator) {
@@ -462,23 +523,44 @@ struct VoiceHoldInput: UIViewRepresentable {
 
     final class Coordinator: NSObject, UIGestureRecognizerDelegate {
         var parent: VoiceHoldInput
+        private weak var activeTouch: UITouch?
         private var origin = CGPoint.zero
         init(_ parent: VoiceHoldInput) { self.parent = parent }
         var canBegin: Bool {
             let state = parent.voice.state
+            if parent.onImageHold != nil { return !state.active }
             return state.voiceMode && (!state.active || state.inputBlocked || state.touchPending)
         }
 
         func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
-            origin = touch.location(in: nil)
-            return canBegin
+            guard canBegin else { return false }
+            activeTouch = touch
+            origin = touch.location(in: touch.window)
+            return true
         }
+
+        @objc func shortPress() { parent.voice.shortImagePress() }
 
         @objc func changed(_ gesture: UILongPressGestureRecognizer) {
             switch gesture.state {
-            case .began: parent.onHoldingChanged(true); parent.voice.press()
-            case .changed: parent.voice.move(gesture.location(in: nil).y - origin.y)
-            case .ended: parent.voice.release(); parent.onHoldingChanged(false)
+            case .began:
+                parent.onHoldingChanged(true)
+                if let onImageHold = parent.onImageHold {
+                    // 权限或语音不可用弹窗可能立即出现，先结束原生编辑，避免关闭弹窗后恢复键盘。
+                    gesture.view?.window?.endEditing(true)
+                    onImageHold()
+                    parent.voice.pressWithImages()
+                } else { parent.voice.press() }
+            case .changed, .ended:
+                // 始终读取同一根手指在窗口内的坐标。横屏松手时识别器的触点中心可能已经失效。
+                if let touch = activeTouch {
+                    let point = touch.location(in: touch.window)
+                    parent.voice.move(horizontal: point.x - origin.x, vertical: point.y - origin.y)
+                }
+                if gesture.state == .ended {
+                    parent.voice.release()
+                    parent.onHoldingChanged(false)
+                }
             case .cancelled, .failed: parent.voice.cancel(); parent.onHoldingChanged(false)
             default: break
             }
@@ -487,6 +569,13 @@ struct VoiceHoldInput: UIViewRepresentable {
 }
 
 final class CommandTextView: UITextView {
+    var onAttach: ((CommandTextView) -> Void)?
+
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        if window != nil { onAttach?(self) }
+    }
+
     var onFocusWillChange: ((Bool) -> Void)?
     var onPasteAttachments: (([NSItemProvider]) -> Void)?
 
@@ -698,6 +787,7 @@ final class CommandTextView: UITextView {
 }
 
 struct ConversationView: View {
+    @StateObject private var computerVideo = ComputerVideoModel()
     @Environment(\.dismiss) private var dismissConversation
     @EnvironmentObject private var store: AppStore
     @Environment(\.colorScheme) private var colorScheme
@@ -714,6 +804,7 @@ struct ConversationView: View {
     @State private var initialDraftFocusPending = false
     @State private var draftSelection = NSRange(location: NSNotFound, length: 0)
     @State private var voiceSnapshot: SharedVoiceInputSnapshot?
+    @State private var voiceFlight: VoiceBubbleFlight?
     @State private var voiceTouchActive = false
     @State private var voiceToast: String?
     @State private var showsPhotoPicker = false
@@ -838,6 +929,8 @@ struct ConversationView: View {
                     store.setTeamModeEnabled(false, sessionID: target.id, confirmed: true)
                 }, secondaryButton: .cancel(Text("取消")))
         }
+        .background(ComputerVideoConnection(model: computerVideo, gateway: store.gateway,
+            connectors: store.connectors, session: !store.isViewingTeamMember ? store.selectedSessionId : nil))
         .sheet(item: $store.genuiDetail) { detail in
             GenuiDetailSheet(detail: detail)
         }
@@ -890,7 +983,12 @@ struct ConversationView: View {
                 timeline: store.displayedConversationTimeline(for: sessionID ?? "__empty__"),
                 supplementalEntries: supplementalViewportEntries,
                 makeEntries: { items in
-                    makeConversationViewportEntries(from: items)
+                    var entries = makeConversationViewportEntries(from: items)
+                    if let state = computerVideo.status, state.visible, computerVideo.sessionID == sessionID {
+                        entries.append(.init(id: "computer-video-" + state.id, revision: state.hashValue,
+                            content: AnyView(ComputerVideoCard(model: computerVideo))))
+                    }
+                    return entries
                 },
                 topInset: pageTopInset + 8,
                 bottomInset: composerHeight + ConversationComposerChromeMetrics.bottomClearance,
@@ -1089,6 +1187,12 @@ struct ConversationView: View {
                 }
             }
             .zIndex(2)
+            if voiceState.overlayVisible || !voiceState.releasePreview.isEmpty || voiceFlight != nil {
+                let current = voiceFlight
+                VoiceTranscriptBackdrop(state: voiceState, flight: current) {
+                    if voiceFlight === current { voiceFlight = nil }
+                }.allowsHitTesting(false).zIndex(2.5)
+            }
             ZStack {
                 if voiceState.overlayVisible {
                     VoiceRipplePanel(state: voiceState)
@@ -1210,17 +1314,25 @@ struct ConversationView: View {
         .onAppear {
             store.seedComposerDraft(initialDraft, for: store.selectedSessionId)
             store.voiceInput.onDraftUpdate = { composerTextBinding.wrappedValue = $0 }
+            store.voiceInput.onFocusEditor = { composerIsFocused = true }
             store.voiceInput.onSubmitTranscript = submitVoiceTranscript
             store.voiceInput.open(context: store.selectedSessionId ?? "new-session", draft: composerEditableText)
             store.voiceInput.keyboardChanged(composerIsFocused)
         }
         .onDisappear {
             voiceTouchActive = false
+            voiceFlight = nil
             store.voiceInput.output.stop()
             store.voiceInput.leave()
             store.leaveSessionAgentPreset()
         }
+        .onChangeCompat(of: store.messageSubmissionPending) { _, pending in
+            if !pending, let flight = voiceFlight, store.messageAcceptedRequestID != flight.target.requestId {
+                voiceFlight = nil
+            }
+        }
         .onChangeCompat(of: store.selectedSessionId) { previous, current in
+            if previous != nil { voiceFlight = nil }
             if store.isDraftWorkspaceReplacement(from: previous, to: current) {
                 store.copyComposerDraft(from: previous, to: current)
             }
@@ -1654,8 +1766,8 @@ struct ConversationView: View {
         composerIsFocused || voiceState.inputBlocked || voiceState.pendingTranscript != nil
     }
 
-    private var keepsComposerActionWhenCollapsed: Bool {
-        voiceState.supported || voiceState.voiceMode || showsSessionStopButton || composerHasContent
+    private var showsComposerAction: Bool {
+        composerExpanded || voiceState.supported || voiceState.voiceMode || showsSessionStopButton || composerHasContent
     }
 
     private var composerLayoutAnimation: Animation {
@@ -1713,7 +1825,8 @@ struct ConversationView: View {
             } content: {
                 VStack(alignment: .leading, spacing: 12) {
                     ComposerMorphLayout(expansion: composerExpanded ? 1 : 0,
-                                        keepActionWhenCollapsed: keepsComposerActionWhenCollapsed, centerEditor: voiceState.voiceMode) {
+                                        keepActionWhenCollapsed: true, centerEditor: voiceState.voiceMode,
+                                        actionWidth: showsComposerAction ? 80 : 32) {
                         attachmentMenu
                         VoiceComposerTextInput(
                             text: composerTextBinding,
@@ -1735,10 +1848,11 @@ struct ConversationView: View {
                             if composerExpanded { composerTools.transition(.opacity) }
                         }
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
-                        ZStack {
-                            if composerExpanded || keepsComposerActionWhenCollapsed { composerAction.transition(.opacity) }
+                        // 圆环与操作按钮共用固定的尾部区域，收起工具栏时保留同一个弹窗锚点。
+                        HStack(spacing: 6) {
+                            contextUsageButton
+                            if showsComposerAction { composerAction.transition(.opacity) }
                         }
-                        .frame(width: 42, height: 42)
                     }
                     .animation(composerLayoutAnimation, value: composerExpanded)
                     if let pending = voiceState.pendingTranscript {
@@ -1783,26 +1897,6 @@ struct ConversationView: View {
             else {
                 Text(store.selectedSession?.title ?? String(localized: "成员会话")).appFont(.caption).foregroundStyle(.secondary).lineLimit(1)
             }
-
-            Button { showsContextUsage = true } label: {
-                if contextIsLoading && store.selectedContextSnapshot == nil {
-                    ProgressView().controlSize(.small).frame(width: 26, height: 26)
-                } else {
-                    ContextUsageRing(progress: contextProgress)
-                }
-            }
-            .buttonStyle(.plain)
-            .disabled(store.selectedContextSnapshot == nil)
-            .accessibilityLabel(String(localized: "a11y.context.percent", defaultValue: "上下文已用 \(Int(contextProgress * 100))%"))
-            .popover(isPresented: $showsContextUsage, arrowEdge: .bottom) {
-                if #available(iOS 16.4, *) {
-                    ContextUsagePopover(snapshot: store.selectedContextSnapshot)
-                        .presentationCompactAdaptation(.popover)
-                } else {
-                    ContextUsagePopover(snapshot: store.selectedContextSnapshot)
-                        .background(.ultraThinMaterial)
-                }
-            }
         }
         .overlay(alignment: .top) {
             if voiceState.voiceMode {
@@ -1817,14 +1911,48 @@ struct ConversationView: View {
         }
     }
 
-    private func submitVoiceTranscript(context: String, text: String) {
+    private var contextUsageButton: some View {
+        Button { showsContextUsage = true } label: {
+            Group {
+                if contextIsLoading && store.selectedContextSnapshot == nil {
+                    ProgressView().controlSize(.small)
+                } else {
+                    ContextUsageRing(progress: contextProgress)
+                }
+            }
+            .frame(width: 32, height: 42)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(store.selectedContextSnapshot == nil)
+        .accessibilityIdentifier("context-usage-ring")
+        .accessibilityLabel(String(localized: "a11y.context.percent", defaultValue: "上下文已用 \(Int(contextProgress * 100))%"))
+        .popover(isPresented: $showsContextUsage, arrowEdge: .bottom) {
+            let details = ContextUsagePopover(snapshot: store.selectedContextSnapshot)
+            if #available(iOS 18.0, *) {
+                details.presentationSizing(.fitted).presentationCompactAdaptation(.popover)
+            } else if #available(iOS 16.4, *) {
+                details.presentationCompactAdaptation(.popover)
+            } else {
+                details.background(.ultraThinMaterial)
+            }
+        }
+    }
+
+    private func submitVoiceTranscript(context: String, text: String, preview: String) {
         guard context == (store.selectedSessionId ?? "new-session"), composerEditableText.isEmpty else { return }
         let canSubmit = !composerHasContent && !isImportingImages && !store.fileUploads.preparing &&
             !store.waitingForNewSession && !store.messageSubmissionPending && !store.commandSubmissionPending
         composerTextBinding.wrappedValue = text
         guard canSubmit, store.gateway.state.isConnected else { return }
         // 语音始终按消息文本发送，不能把识别出的斜杠指令当作命令执行。
+        let sessionID = store.selectedSessionId
+        let ids = conversationItems.compactMap { $0.kind == .user ? $0.id : nil }
         submitComposer(text, allowCommands: false)
+        guard !preview.isEmpty, !reduceMotion, store.messageSubmissionPending,
+              let requestID = store.messageSubmissionRequestID else { return }
+        let target = VoiceSendTarget(requestId: requestID, sessionId: sessionID, text: text, previousUserIds: ids)
+        voiceFlight = VoiceBubbleFlight(target: target, preview: preview)
     }
 
     private func submitComposer(_ content: String, allowCommands: Bool = true) {
@@ -2291,10 +2419,6 @@ struct ConversationView: View {
     }
 
     private var composerBottomPadding: CGFloat {
-        // Keep the overlay's measured height stable across focus changes.
-        // SwiftUI already avoids the keyboard because only the container safe
-        // area is ignored; this inset preserves a comfortable visual gap both
-        // above the Home Indicator and above the keyboard.
         ConversationComposerChromeMetrics.bottomPadding(safeAreaInset: bottomSafeAreaInset)
     }
 
@@ -2720,9 +2844,11 @@ struct ConversationView: View {
         }
     }
 
-    private func messageRow(_ item: ConversationItem, speech: [String]?, showsCopyButton: Bool, sessionID: String, isSearchContext: Bool = false) -> some View {
+    private func messageRow(_ item: ConversationItem, speech: [String]?, showsCopyButton: Bool, sessionID: String, isSearchContext: Bool = false,
+                            flight: VoiceBubbleFlight? = nil) -> some View {
         ConversationRow(
             item: item,
+            voiceFlight: flight,
             showsCopyButton: showsCopyButton,
             speech: speech,
             onFork: showsCopyButton && !isSearchContext ? forkAction(item, sessionID: sessionID) : nil,
@@ -2764,10 +2890,16 @@ struct ConversationView: View {
     private func makeConversationViewportEntries(from items: [ConversationItem]) -> [ConversationViewportEntry] {
         guard let sessionID = store.selectedSessionId else { return [] }
         let isSearchContext = store.isShowingSearchContext
+        let destination = voiceFlight.flatMap { flight in
+            items.last { $0.kind == .user && flight.target.matchesUserRow(sessionId: sessionID, id: $0.id, text: $0.text) }?.id
+        }
         var entries = ConversationDisplayEntry.make(from: items, imageReference: { url in
             store.galleryImageReference(url: url, sessionID: sessionID)
         }).flatMap { entry in
             let revision = viewportEntryRevision(entry, isSearchContext: isSearchContext)
+            let flight: VoiceBubbleFlight?
+            if case .message(let item) = entry.content, item.id == destination { flight = voiceFlight }
+            else { flight = nil }
             if case .message(let item) = entry.content,
                item.kind == .user,
                item.textParts?.contains(where: { $0.type == "quote" }) != true {
@@ -2775,8 +2907,8 @@ struct ConversationView: View {
                     id: entry.id,
                     revision: revision,
                     userMessage: .init(item: item, imageData: { store.imageData(for: $0, sessionID: sessionID) },
-                        showsCopyButton: entry.showsCopyButton, onOpenFile: uploadedFileOpener()),
-                    markdownContent: AnyView(messageRow(item, speech: entry.speech, showsCopyButton: entry.showsCopyButton, sessionID: sessionID, isSearchContext: isSearchContext)),
+                        showsCopyButton: entry.showsCopyButton, onOpenFile: uploadedFileOpener(), voiceFlight: flight),
+                    markdownContent: AnyView(messageRow(item, speech: entry.speech, showsCopyButton: entry.showsCopyButton, sessionID: sessionID, isSearchContext: isSearchContext, flight: flight)),
                     layoutRevision: viewportEntryRevision(entry, includesImageState: false)
                 )]
             }
@@ -2785,7 +2917,7 @@ struct ConversationView: View {
                 return [ConversationViewportEntry(
                     id: entry.id,
                     revision: revision,
-                    content: AnyView(messageRow(item, speech: entry.speech, showsCopyButton: entry.showsCopyButton, sessionID: sessionID, isSearchContext: isSearchContext)),
+                    content: AnyView(messageRow(item, speech: entry.speech, showsCopyButton: entry.showsCopyButton, sessionID: sessionID, isSearchContext: isSearchContext, flight: flight)),
                     // 生成中与完成态共用 MarkdownUI；高度按正文版本更新，根视图身份保持稳定。
                     clipsContentToBounds: !markdownContainsAppLinkCards(item.text),
                     layoutRevision: viewportEntryRevision(entry, includesImageState: false),
@@ -3796,12 +3928,13 @@ private struct ContentSizedCommandScrollView<Content: View>: View {
     }
 }
 
-/// Reads the physical window inset even when the SwiftUI conversation surface
-/// deliberately draws through the container safe area. This keeps glass and
-/// shadows continuous while the interactive composer still avoids the Home
-/// Indicator on every device shape.
-/// 只补偿 SwiftUI 尚未避让的底部遮挡，避免重复叠加完整键盘高度。
 enum ComposerKeyboardAvoidance {
+    // SwiftUI 已抬升的距离和手动补偿都能避开主屏幕指示条，只保留尚未覆盖的安全区。
+    static func remainingSafeArea(bottomSafeArea: CGFloat, windowBottom: CGFloat, viewBottom: CGFloat,
+                                  additionalInset: CGFloat) -> CGFloat {
+        max(0, bottomSafeArea - max(0, windowBottom - viewBottom) - additionalInset)
+    }
+
     static func additionalInset(viewFrame: CGRect, keyboardFrame: CGRect, bottomSafeArea: CGFloat) -> CGFloat {
         guard !viewFrame.isEmpty, !viewFrame.isInfinite, !keyboardFrame.isNull, !keyboardFrame.isInfinite,
               keyboardFrame.height > bottomSafeArea + 0.5,
@@ -3819,40 +3952,26 @@ struct WindowBottomSafeAreaReader: UIViewRepresentable {
 
     func makeUIView(context: Context) -> SafeAreaReportingView {
         let view = SafeAreaReportingView()
-        view.onBottomInsetChange = publish
-        view.onWindowHeightChange = publishHeight
-        view.onKeyboardInsetChange = publishKeyboardInset
+        view.onLayoutChange = publish
         return view
     }
 
     func updateUIView(_ view: SafeAreaReportingView, context: Context) {
-        view.onBottomInsetChange = publish
-        view.onWindowHeightChange = publishHeight
-        view.onKeyboardInsetChange = publishKeyboardInset
+        view.onLayoutChange = publish
         view.publishBottomInset()
     }
 
-    private func publish(_ inset: CGFloat) {
-        guard abs(bottomInset - inset) > 0.5 else { return }
-        DispatchQueue.main.async {
-            bottomInset = inset
+    private func publish(bottom: CGFloat, keyboard: CGFloat, height: CGFloat) {
+        if abs(bottomInset - bottom) > 0.5 { bottomInset = bottom }
+        if abs(keyboardInset - keyboard) > 0.5 { keyboardInset = keyboard }
+        if let windowHeight, height > 0, abs(windowHeight.wrappedValue - height) > 0.5 {
+            windowHeight.wrappedValue = height
         }
     }
 
-    private func publishHeight(_ height: CGFloat) {
-        guard let windowHeight, height > 0, abs(windowHeight.wrappedValue - height) > 0.5 else { return }
-        DispatchQueue.main.async { windowHeight.wrappedValue = height }
-    }
-
-    private func publishKeyboardInset(_ inset: CGFloat) {
-        guard abs(keyboardInset - inset) > 0.5 else { return }
-        DispatchQueue.main.async { keyboardInset = inset }
-    }
-
     final class SafeAreaReportingView: UIView {
-        var onBottomInsetChange: ((CGFloat) -> Void)?
-        var onWindowHeightChange: ((CGFloat) -> Void)?
-        var onKeyboardInsetChange: ((CGFloat) -> Void)?
+        var onLayoutChange: ((CGFloat, CGFloat, CGFloat) -> Void)?
+        private var updateScheduled = false
         private var keyboardScreenFrame: CGRect?
 
         override init(frame: CGRect) {
@@ -3905,17 +4024,31 @@ struct WindowBottomSafeAreaReader: UIViewRepresentable {
         }
 
         func publishBottomInset() {
-            let inset = window?.safeAreaInsets.bottom ?? safeAreaInsets.bottom
-            onBottomInsetChange?(inset)
-            if let height = window?.bounds.height { onWindowHeightChange?(height) }
+            // 同一轮键盘通知和布局回调可能给出不同高度，统一在布局后读取最新位置。
+            guard !updateScheduled else { return }
+            updateScheduled = true
+            DispatchQueue.main.async { [weak self] in
+                self?.updateScheduled = false
+                self?.reportInsets()
+            }
+        }
+
+        private func reportInsets() {
+            guard let window else { return }
+            let inset = window.safeAreaInsets.bottom
             var keyboardFrame = keyboardLayoutGuide.layoutFrame
-            if keyboardFrame.height <= inset + 0.5, let screenFrame = keyboardScreenFrame, let window {
+            if keyboardFrame.height <= inset + 0.5, let screenFrame = keyboardScreenFrame {
                 let windowFrame = window.convert(screenFrame, from: window.screen.coordinateSpace)
                 keyboardFrame = convert(windowFrame, from: window)
             }
-            onKeyboardInsetChange?(ComposerKeyboardAvoidance.additionalInset(
+            let extra = ComposerKeyboardAvoidance.additionalInset(
                 viewFrame: bounds, keyboardFrame: keyboardFrame, bottomSafeArea: inset
-            ))
+            )
+            let remaining = ComposerKeyboardAvoidance.remainingSafeArea(
+                bottomSafeArea: inset, windowBottom: window.bounds.maxY,
+                viewBottom: convert(bounds, to: window).maxY, additionalInset: extra
+            )
+            onLayoutChange?(remaining, extra, window.bounds.height)
         }
     }
 }
@@ -4290,16 +4423,30 @@ private struct ContextUsagePopover: View {
         return min(1, max(0, Double(pressureTokens) / Double(contextWindow)))
     }
 
+    private var usageTitle: some View {
+        HStack(alignment: .firstTextBaseline) {
+            Text("上下文已用").foregroundStyle(.secondary)
+            Text("\(Int((progress * 100).rounded()))%").fontWeight(.semibold)
+        }
+    }
+
+    private var tokenCount: some View {
+        Text("~\(compact(pressureTokens)) / \(compact(contextWindow))")
+            .appFont(.subheadline.monospacedDigit())
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            HStack(alignment: .firstTextBaseline) {
-                Text("上下文已用")
-                    .foregroundStyle(.secondary)
-                Text("\(Int((progress * 100).rounded()))%")
-                    .fontWeight(.semibold)
-                Spacer()
-                Text("~\(compact(pressureTokens)) / \(compact(contextWindow))")
-                    .appFont(.subheadline.monospacedDigit())
+            ViewThatFits(in: .horizontal) {
+                HStack(alignment: .firstTextBaseline) {
+                    usageTitle
+                    Spacer()
+                    tokenCount
+                }
+                VStack(alignment: .leading, spacing: 4) {
+                    usageTitle
+                    tokenCount
+                }
             }
 
             ProgressView(value: progress)
@@ -4324,6 +4471,7 @@ private struct ContextUsagePopover: View {
         }
         .padding(18)
         .frame(width: 300)
+        .fixedSize(horizontal: false, vertical: true)
     }
 
     private func usageRow(_ title: String, value: Int?, color: Color) -> some View {
@@ -5634,6 +5782,7 @@ struct AttachmentGallery: View {
 
 struct ConversationRow: View {
     let item: ConversationItem
+    var voiceFlight: VoiceBubbleFlight? = nil
     let showsCopyButton: Bool
     var speech: [String]? = nil
     var onFork: (() -> Void)? = nil
@@ -5660,10 +5809,12 @@ struct ConversationRow: View {
                 }
                 if let parts = item.textParts, parts.contains(where: { $0.type == "quote" }) {
                     SentReplyBubble(textParts: parts, knownFiles: item.knownFiles, onOpenFile: onOpenFile)
+                        .background { if let voiceFlight { VoiceBubbleAnchor(flight: voiceFlight, destination: true) } }
                 } else if !item.text.isEmpty {
                     MarkdownContent(item.text, knownFiles: item.knownFiles, onOpenFile: onOpenFile)
                         .padding(.horizontal, 10).padding(.vertical, 10)
                         .background(userBubbleFill, in: RoundedRectangle(cornerRadius: 15, style: .continuous))
+                        .background { if let voiceFlight { VoiceBubbleAnchor(flight: voiceFlight, destination: true) } }
                         .overlay {
                             RoundedRectangle(cornerRadius: 15, style: .continuous).stroke(userBubbleEdge, lineWidth: 0.7)
                         }
@@ -5673,6 +5824,7 @@ struct ConversationRow: View {
                         .padding(.trailing, MessageActionLayout.bubbleTrailingInset)
                 }
             }
+            .modifier(VoiceBubbleDestination(flight: voiceFlight))
             .padding(.leading, 34)
             .frame(maxWidth: .infinity, alignment: .trailing)
             .padding(.vertical, 12)
@@ -6582,14 +6734,33 @@ struct SentReplyBubble: View {
     var fill: Color? = nil
     var edge: Color? = nil
     var quoteFill: Color? = nil
-    @Environment(\.colorScheme) private var colorScheme
+
+    var body: some View {
+        SentReplyContent(textParts: textParts, knownFiles: knownFiles, onOpenFile: onOpenFile, quoteFill: quoteFill)
+            .padding(10)
+            .foregroundStyle(Color.primary)
+            .background(fill ?? Color("SentReplyBubbleBackground"),
+                in: RoundedRectangle(cornerRadius: 15, style: .continuous))
+            .overlay {
+                RoundedRectangle(cornerRadius: 15, style: .continuous)
+                    .stroke(edge ?? Color("SentReplyBubbleBorder"), lineWidth: 0.7)
+            }
+            .accessibilityIdentifier("sent-reply-bubble")
+    }
+}
+
+struct SentReplyContent: View {
+    let textParts: [GatewayTextPart]
+    let knownFiles: [PresentedFile]
+    let onOpenFile: ((String) -> Void)?
+    let quoteFill: Color?
 
     private var bodyText: String {
         textParts.filter { $0.type == "text" }.map(\.text).joined().trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     var body: some View {
-        SentReplyContentLayout {
+        SentMessageContentLayout {
             ForEach(Array(textParts.filter { $0.type == "quote" }.enumerated()), id: \.offset) { _, part in
                 SentMessageQuote(text: part.text, fill: quoteFill)
             }
@@ -6599,15 +6770,6 @@ struct SentReplyBubble: View {
                     .accessibilityIdentifier("sent-reply-body")
             }
         }
-        .padding(10)
-        .foregroundStyle(Color.primary)
-        .background(fill ?? Color("SentReplyBubbleBackground"),
-            in: RoundedRectangle(cornerRadius: 15, style: .continuous))
-        .overlay {
-            RoundedRectangle(cornerRadius: 15, style: .continuous)
-                .stroke(edge ?? Color("SentReplyBubbleBorder"), lineWidth: 0.7)
-        }
-        .accessibilityIdentifier("sent-reply-bubble")
     }
 }
 
@@ -6631,14 +6793,17 @@ private struct SentMessageQuote: View {
     }
 }
 
-/// 限制总宽度为 360 点，同时让短引用和短回复自然收窄。
-private struct SentReplyContentLayout: Layout {
+/// 引用随内容收窄。图文消息以末尾的缩略图为准，窄图仍给说明文字留出阅读宽度。
+struct SentMessageContentLayout: Layout {
+    var fitCaptionToImage = false
     private let spacing: CGFloat = 8
 
     func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
         let maximumWidth = max(1, min(340, proposal.width ?? 340))
-        let naturalWidth = subviews.map { $0.sizeThatFits(.unspecified).width }.max() ?? 0
-        let width = min(maximumWidth, max(1, naturalWidth))
+        let widths = subviews.map { $0.sizeThatFits(.unspecified).width }
+        let naturalWidth = max(1, widths.max() ?? 0)
+        let limit = fitCaptionToImage ? max(160, widths.last ?? 0) : maximumWidth
+        let width = min(maximumWidth, naturalWidth, limit)
         let height = subviews.reduce(CGFloat.zero) { $0 + $1.sizeThatFits(.init(width: width, height: nil)).height }
         return CGSize(width: width, height: height + spacing * CGFloat(max(0, subviews.count - 1)))
     }
@@ -7882,7 +8047,12 @@ struct ConversationGalleryUITestHarness: View {
 
     init() {
         let timeline = ConversationTimeline()
-        timeline.publish([Self.item(2, kind: .user), Self.item(3, kind: .assistant), Self.item(4, kind: .generatedImages)])
+        if ProcessInfo.processInfo.environment["DSH_GALLERY_STACK"] == "1" {
+            timeline.publish([ConversationItem(id: "stack", kind: .user, title: "", text: "",
+                images: Self.attachments, isError: false, date: Date())])
+        } else {
+            timeline.publish([Self.item(2, kind: .user), Self.item(3, kind: .assistant), Self.item(4, kind: .generatedImages)])
+        }
         _timeline = State(initialValue: timeline)
         _gallery = StateObject(wrappedValue: ConversationImageGalleryModel(timeline: timeline))
     }

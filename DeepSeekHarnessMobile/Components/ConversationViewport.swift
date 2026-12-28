@@ -1,5 +1,6 @@
 import SwiftUI
 import UIKit
+import Combine
 import ChatLayout
 import class DeepSeekHarnessShared.FileIconCatalog
 #if DEBUG
@@ -41,6 +42,7 @@ struct ConversationViewportEntry: Identifiable {
         }
 
         let text: String
+        var voiceFlight: VoiceBubbleFlight?
         let images: [Image]
         let files: [PresentedFile]
         var onOpenFile: ((PresentedFile) -> Void)?
@@ -54,10 +56,12 @@ struct ConversationViewportEntry: Identifiable {
             self.showsCopyButton = showsCopyButton
         }
 
-        init(item: ConversationItem, imageData: (String) -> Data?, showsCopyButton: Bool, onOpenFile: ((PresentedFile) -> Void)? = nil) {
+        init(item: ConversationItem, imageData: (String) -> Data?, showsCopyButton: Bool, onOpenFile: ((PresentedFile) -> Void)? = nil,
+             voiceFlight: VoiceBubbleFlight? = nil) {
             self.init(text: item.text, images: item.images.map {
                 Image(id: $0.id, data: imageData($0.id), width: $0.width, height: $0.height, name: $0.name)
             }, files: item.files, showsCopyButton: showsCopyButton, onOpenFile: onOpenFile)
+            self.voiceFlight = voiceFlight
         }
     }
 
@@ -882,7 +886,7 @@ final class ConversationViewportController: UIViewController, UICollectionViewDe
         guard let makeEntries else { return }
         let entries = supplementalEntries + makeEntries(snapshot.items)
         let hasContent = hasProjectedConversationContent || !snapshot.items.isEmpty ||
-            entries.contains { $0.id == "deep-search-progress" }
+            entries.contains { $0.id == "deep-search-progress" || $0.id.hasPrefix("computer-video-") }
         apply(
             entries: entries,
             revision: projectedRevision ?? snapshot.revision,
@@ -1510,7 +1514,7 @@ final class ConversationViewportController: UIViewController, UICollectionViewDe
         let configuredChanged = changed.filter { !lightweightChanged.contains($0) }
         let keepTail = isPinnedToBottom && (
             revision != lastAppliedRevision ||
-                (hasStructureChange && ids.last == "deep-search-progress")
+                (hasStructureChange && (ids.last == "deep-search-progress" || ids.last?.hasPrefix("computer-video-") == true))
         )
         let interactionGeneration = userInteractionGeneration
         lastAppliedRevision = revision
@@ -3156,6 +3160,32 @@ final class HostedConversationCell: StableSelfSizingCollectionViewCell {
     }
 }
 
+/// Bot 消息也使用工作模式的原生卡片、数量徽标和按压反馈。
+struct SentImageStack: UIViewRepresentable {
+    let attachments: [GatewayImageAttachment]
+    let thumbnails: [String: UIImage]
+    let open: () -> Void
+
+    func makeUIView(context: Context) -> UIControl {
+        let images = attachments.map {
+            ConversationViewportEntry.UserMessage.Image(id: $0.id, data: nil, width: $0.width, height: $0.height, name: $0.name)
+        }
+        let control = UserMessageCell.AttachmentPreviewControl(images: images, availableWidth: .greatestFiniteMagnitude)
+        control.addAction(UIAction { _ in open() }, for: .touchUpInside)
+        return control
+    }
+
+    func updateUIView(_ uiView: UIControl, context: Context) {
+        guard let control = uiView as? UserMessageCell.AttachmentPreviewControl else { return }
+        for (id, view) in control.imageViewsByID { view.image = thumbnails[id] }
+    }
+
+    func sizeThatFits(_ proposal: ProposedViewSize, uiView: UIControl, context: Context) -> CGSize? {
+        let side = min(uiView.intrinsicContentSize.width, proposal.width ?? .infinity)
+        return CGSize(width: side, height: side)
+    }
+}
+
 /// User messages are intentionally rendered without `UIHostingConfiguration`.
 /// They are sparse in the timeline, so creating a new SwiftUI host exactly as
 /// one enters the viewport produced a visible hitch. This lightweight UIKit
@@ -3178,7 +3208,7 @@ private final class UserMessageCell: StableSelfSizingCollectionViewCell {
     /// solve a second nested stack of competing width/height constraints.
     /// Multiple images use equal square cards and `scaleAspectFill`, so cards
     /// may crop their thumbnail but never stretch the source image.
-    private final class AttachmentPreviewControl: UIControl {
+    fileprivate final class AttachmentPreviewControl: UIControl {
         private let visibleIDs: [String]
         private let preferredSize: CGSize
         private let cardSide: CGFloat
@@ -3256,12 +3286,13 @@ private final class UserMessageCell: StableSelfSizingCollectionViewCell {
             }
 
             let count = visibleIDs.count
+            let side = min(cardSide, max(0, bounds.width - cardOffset * CGFloat(count - 1)))
             for (index, id) in visibleIDs.enumerated() {
                 // First attachment stays on top and closest to the message;
                 // the remaining cards fan toward the upper trailing edge.
                 let x = cardOffset * CGFloat(index)
                 let y = cardOffset * CGFloat(count - 1 - index)
-                imageViewsByID[id]?.frame = CGRect(x: x, y: y, width: cardSide, height: cardSide)
+                imageViewsByID[id]?.frame = CGRect(x: x, y: y, width: side, height: side)
             }
             if let frontFrame = imageViewsByID[visibleIDs[0]]?.frame {
                 countLabel.font = .appPreferredFont(forTextStyle: .caption1).withWeight(.semibold)
@@ -3367,6 +3398,15 @@ private final class UserMessageCell: StableSelfSizingCollectionViewCell {
     private var renderedFileWidth: CGFloat = 0
     private var renderedFileFontSize: CGFloat = 0
     private let bubbleView = UIView()
+    private var voiceReveal: AnyCancellable?
+    private weak var voiceFlight: VoiceBubbleFlight? {
+        didSet {
+            if oldValue?.bubble === bubbleView { oldValue?.bubble = nil }
+            voiceFlight?.bubble = bubbleView
+            voiceReveal = voiceFlight?.$reveal.sink { [weak self] alpha in self?.stack.alpha = alpha }
+            if voiceFlight == nil { stack.alpha = 1 }
+        }
+    }
     private let messageLabel = UILabel()
     private let copyButton = UIButton(type: .system)
     private let actions = UIStackView()
@@ -3504,6 +3544,7 @@ private final class UserMessageCell: StableSelfSizingCollectionViewCell {
         super.prepareForReuse()
         copyResetWorkItem?.cancel()
         copyResetWorkItem = nil
+        voiceFlight = nil
         messageLabel.text = nil
         onOpenImagePreview = nil
         onOpenFile = nil
@@ -3521,6 +3562,7 @@ private final class UserMessageCell: StableSelfSizingCollectionViewCell {
     }
 
     func apply(_ payload: ConversationViewportEntry.UserMessage, containerWidth: CGFloat) {
+        voiceFlight = payload.voiceFlight
         onOpenFile = payload.onOpenFile
         messageLabel.font = .appPreferredFont(forTextStyle: .body)
         if messageLabel.text != payload.text {
