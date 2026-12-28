@@ -3593,7 +3593,7 @@ internal object AndroidStrings {
         "voice.permissionDenied" to "Разрешите доступ к микрофону в системных настройках",
         "voice.recordingInvalid" to "Некорректные данные записи. Повторите попытку.",
         "voice.recordingLimitTooSmall" to "У голосового сервиса слишком короткий лимит записи",
-        "voice.limitReached" to "Достигнут лимит записи. Расшифровываем…",
+        "voice.limitReached" to "Достигнут лимит записи (%1\$s). Распознавание:",
         "voice.timeout" to "Время обработки голоса истекло. Повторите попытку.",
         "voice.serviceClosed" to "Голосовой сервис остановлен. Повторите попытку.",
         "voice.recognitionFailed" to "Не удалось распознать голос. Повторите попытку.",
