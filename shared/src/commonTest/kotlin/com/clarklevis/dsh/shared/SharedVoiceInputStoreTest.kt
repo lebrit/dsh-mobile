@@ -145,6 +145,32 @@ class SharedVoiceInputStoreTest {
         assertNull(store.acceptJson(frame).submitContext)
     }
 
+    @Test fun consecutiveHoldsSendWithoutSwitchingModesOrReusingThePreviousDraft() {
+        val store = ready()
+        for (index in 1..2) {
+            val now = index * 2000L
+            val start = store.touchDown(now, true).effects.single { it.action == "start" }
+            val token = start.recordingId
+            store.captureStarted(token, now + 1)
+            store.press(now + 100)
+            store.release(now + 800)
+            val plan = assertNotNull(store.transcriptionPlan(token, false))
+            store.transcriptionReady(plan.prepare(ByteArray(16000)), now + 1000)
+            val frame = """{"kind":"speech-transcript","requestId":"$token","text":"第${index}条"}"""
+            val sent = store.acceptJson(frame)
+            assertEquals("session-1", sent.submitContext)
+            assertEquals("第${index}条", sent.draftUpdate)
+            assertTrue(sent.snapshot.voiceMode)
+            assertFalse(sent.snapshot.active)
+            assertFalse(sent.snapshot.keyboardVisible)
+            assertTrue(sent.effects.any { it.action == "releaseCapture" })
+            assertFalse(sent.effects.any { it.action == "focusEditor" || it.action == "start" })
+            assertNull(store.acceptJson(frame).submitContext)
+            store.draftChanged("")
+        }
+        assertFalse(store.draftChanged("发送失败后保留草稿").snapshot.voiceMode)
+    }
+
     @Test fun eitherSideEditsAndUpCancelsEvenAfterChangingDirection() {
         for (x in listOf(-85f, 85f)) {
             val store = ready()
@@ -512,6 +538,42 @@ class SharedVoiceInputStoreTest {
         assertEquals(loud, store.snapshot().level)
         store.level(token, 0f, 1030)
         assertTrue(store.snapshot().level < loud && store.snapshot().level > 0f)
+    }
+
+    @Test fun releaseCreditsOnlyRecentContinuousQuietWindows() {
+        fun delay(release: Long, lastRms: Float = 0f, gap: Boolean = false): Long {
+            val store = ready()
+            val token = capture(store)
+            store.level(token, 0.2f, 1100)
+            store.level(token, 0f, 1150)
+            if (!gap) store.level(token, 0f, 1250)
+            store.level(token, lastRms, 1350)
+            return store.release(release).effects.single { it.action == "stop" }.delayMilliseconds
+        }
+        assertEquals(0L, delay(1360))
+        assertEquals(200L, delay(1360, lastRms = 0.01f))
+        assertEquals(200L, delay(1360, lastRms = Float.NaN))
+        assertEquals(200L, delay(1700))
+        assertEquals(200L, delay(1360, gap = true))
+    }
+
+    @Test fun staleBackgroundAudioCannotSubmitOrReplaceNewRecording() {
+        val store = ready()
+        val token = capture(store)
+        store.level(token, 0.2f, 2400)
+        store.tick(2400)
+        val preview = assertNotNull(store.transcriptionPlan(token, true))
+        store.release(2500)
+        val final = assertNotNull(store.transcriptionPlan(token, false))
+        val pcm = ByteArray(32000) { 20 }
+        assertTrue(store.transcriptionReady(preview.prepare(pcm), 2600).requests.isEmpty())
+        store.cancel()
+        val next = capture(store)
+        store.release(2800)
+        assertTrue(store.transcriptionReady(final.prepare(pcm), 2900).requests.isEmpty())
+        val current = assertNotNull(store.transcriptionPlan(next, false)).prepare(pcm)
+        assertEquals(next, store.transcriptionReady(current, 3000).requests.single().correlationId)
+        assertTrue(store.transcriptionReady(current, 3001).requests.isEmpty())
     }
 
     @Test fun emptyAudioShowsOnlyToastWithoutChangingDraft() {
